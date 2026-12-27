@@ -1,0 +1,59 @@
+---
+title: Voice Clone Lab
+emoji: 🎙️
+colorFrom: purple
+colorTo: gray
+sdk: gradio
+sdk_version: 6.17.3
+python_version: '3.12'
+app_file: app.py
+short_description: Voice cloning and voice design with Qwen3-TTS
+startup_duration_timeout: 1h
+pinned: false
+hf_oauth: true
+models:
+- Qwen/Qwen3-TTS-12Hz-1.7B-Base
+- Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign
+- openai/whisper-large-v3-turbo
+---
+
+# Voice Clone Lab
+
+Stokes ZeroGPU Space for zero-shot voice cloning from one reference clip, and for designing new voices.
+
+- **Qwen3-TTS 1.7B Base** clones the voice (Apache-2.0).
+- **Qwen3-TTS 1.7B VoiceDesign** invents a voice from a written description (Apache-2.0).
+- **Whisper large-v3-turbo** fills in the reference transcript automatically (MIT).
+
+**Clone tab:** the reference is converted to mono, trimmed of leading and trailing silence, capped at 30 s and
+peak-normalised before Whisper transcribes it, so the transcript always matches the audio Qwen gets.
+
+**Design tab:** describe a voice, audition it on a sample line, then "Use this voice in Clone" sends the clip and
+its exact transcript to the Clone tab as the reference, so every line keeps that voice.
+
+**Mix tab:** blend two voices (Library or upload) with a slider. The two speaker embeddings are blended evenly
+by direction, then scaled to the in-between strength. Pitch and tone carry over well; accent and delivery mostly
+don't. Save a take you like and it becomes a normal Library voice, with that take as its reference.
+
+**Dialogue tab:** two to four named speakers, each from an uploaded clip or a Library voice. Write the script with
+tags, `[Name]` or `[1]`, plus `[pause 2s]` for a gap. Lines are generated one at a time with their own seed, level
+matched and joined; any single line can be redone. Download the full WAV, or a ZIP with the WAV, numbered line
+clips and an SRT subtitle file.
+
+**Library tab:** named voices (reference clip + transcript) saved to the dataset
+`stokemctoke/voice-clone-lab-library`, using the `HF_TOKEN` secret (needs write access). Save from the Clone,
+Design or Mix tab, then load any saved voice into Clone, Mix or a Dialogue speaker. The code lives in `library.py`.
+Only the Space owner, signed in with Hugging Face on the Library tab, can use it. Everyone else works with their own
+uploads.
+
+Gradio is held at 6.17.3 because newer Gradio needs `huggingface-hub>=1.16`, while
+`qwen-tts` pins `transformers==4.57.3`, which needs `huggingface-hub<1.0`.
+
+> **Do not accept Hugging Face's "Update Gradio" prompt on this Space.** It changes `sdk_version`
+> above and breaks the app. If it happens again, set `sdk_version` back to `6.17.3`.
+
+**Updating:** GitHub is the master copy. Every push to `master` uploads the files to the Space
+(`.github/workflows/publish.yml`), so edits made directly on the Space get overwritten. It needs the `HF_TOKEN`
+secret (write access to the Space) and the `HF_SPACE` variable (`stokemctoke/Voice-Clone-Lab`) on the GitHub repo.
+
+Only clone voices you own or have permission to use.

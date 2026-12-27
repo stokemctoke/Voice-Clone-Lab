@@ -1,0 +1,31 @@
+# Whenever master changes: update the Hugging Face Space.
+name: Publish
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  space:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}  # needs write access to the Space
+      SPACE: ${{ vars.HF_SPACE }}  # such as owner/name
+    steps:
+      - uses: actions/checkout@v5
+      - name: Upload to the Space
+        run: |
+          if [ -z "$HF_TOKEN" ] || [ -z "$SPACE" ]; then
+            echo "::error::Set the HF_TOKEN secret and the HF_SPACE variable to update the Space from here."
+            exit 1
+          fi
+          mkdir ../space
+          git archive HEAD | tar -x -C ../space --exclude='.github*' --exclude='.gitignore'
+          pipx run --spec huggingface-hub==2.8.0 hf upload "$SPACE" ../space . --repo-type space \
+            --commit-message "Update from GitHub ${GITHUB_SHA::7}"
