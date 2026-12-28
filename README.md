@@ -1,19 +1,20 @@
 ---
 title: Voice Clone Lab
 emoji: 🎙️
-colorFrom: purple
+colorFrom: yellow
 colorTo: gray
 sdk: gradio
 sdk_version: 6.17.3
 python_version: '3.12'
 app_file: app.py
-short_description: Voice cloning and voice design with Qwen3-TTS
+short_description: Voice cloning and design with Qwen3-TTS and ZONOS3-Mini
 startup_duration_timeout: 1h
 pinned: false
 hf_oauth: true
 models:
 - Qwen/Qwen3-TTS-12Hz-1.7B-Base
 - Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign
+- Zyphra/ZONOS3-Mini-hf
 - openai/whisper-large-v3-turbo
 ---
 
@@ -22,8 +23,14 @@ models:
 Stokes ZeroGPU Space for zero-shot voice cloning from one reference clip, and for designing new voices.
 
 - **Qwen3-TTS 1.7B Base** clones the voice (Apache-2.0).
+- **ZONOS3-Mini** also clones the voice: smaller, quicker and 44.1 kHz (Apache-2.0).
 - **Qwen3-TTS 1.7B VoiceDesign** invents a voice from a written description (Apache-2.0).
 - **Whisper large-v3-turbo** fills in the reference transcript automatically (MIT).
+
+**Voice model:** the drop-down at the top sets the model for the Clone, Mix and Dialogue tabs. Design always uses
+Qwen VoiceDesign. Qwen copies the clip itself, using its transcript. ZONOS3-Mini works from a voice fingerprint, so tone
+carries over better than accent. It reads dates like 12/03/2024 the American way, so write "12 March 2024".
+Library voices work with both. **Models** lists everything the Space loads, and **Settings** has the temperature.
 
 **Clone tab:** the reference is converted to mono, trimmed of leading and trailing silence, capped at 30 s and
 peak-normalised before Whisper transcribes it, so the transcript always matches the audio Qwen gets.
@@ -51,6 +58,11 @@ Gradio is held at 6.17.3 because newer Gradio needs `huggingface-hub>=1.16`, whi
 
 > **Do not accept Hugging Face's "Update Gradio" prompt on this Space.** It changes `sdk_version`
 > above and breaks the app. If it happens again, set `sdk_version` back to `6.17.3`.
+
+**The code:** `app.py` is the page, `engines.py` the voice models and `theme.py` the look, which comes from
+[Fluxxen](https://huggingface.co/spaces/stokemctoke/fluxxen). To add a voice model, add a class to `engines.py`.
+ZONOS3-Mini runs Python code from its own repo, so it is pinned to one version there. To work on the page without
+models or a GPU, run `VOICE_LAB_DRY_RUN=1 python app.py`.
 
 **Updating:** GitHub is the master copy. Every push to `master` uploads the files to the Space
 (`.github/workflows/publish.yml`), so edits made directly on the Space get overwritten. It needs the `HF_TOKEN`

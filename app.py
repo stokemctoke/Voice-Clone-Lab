@@ -1,7 +1,7 @@
 """Voice Clone Lab: zero-shot voice cloning and voice design on ZeroGPU.
 
-Qwen3-TTS 1.7B Base clones the voice; Whisper large-v3-turbo transcribes the reference;
-Qwen3-TTS 1.7B VoiceDesign invents new voices from a written description.
+The voice models that clone are in engines.py, and the look of the page is in theme.py. Here,
+Whisper large-v3-turbo transcribes the reference and Qwen3-TTS 1.7B VoiceDesign invents new voices.
 """
 
 import os
@@ -28,11 +28,10 @@ import numpy as np
 import soundfile as sf
 import torch
 
-DRY_RUN = os.environ.get("VOICE_LAB_DRY_RUN") == "1"  # UI work without weights or GPU
-
-QWEN_ID = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
-DESIGN_ID = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
-WHISPER_ID = "openai/whisper-large-v3-turbo"
+from engines import (
+    DEFAULT_ENGINE, DESIGN_ID, DRY_RUN, ENGINES, WHISPER_ID, get_engine, models_html, needs_transcript,
+)
+from theme import CSS, HEAD, THEME
 
 MAX_CHARS = 1200
 MIN_REF_S, MAX_REF_S = 3.0, 30.0
@@ -41,7 +40,6 @@ MAX_SAMPLE_CHARS = 400
 # --------------------------------------------------------------------------------------
 # Models (loaded at module scope; ZeroGPU intercepts the move to CUDA)
 # --------------------------------------------------------------------------------------
-QWEN = None
 DESIGN = None
 ASR = None
 if not DRY_RUN:
@@ -49,12 +47,8 @@ if not DRY_RUN:
     from qwen_tts import Qwen3TTSModel
     from transformers import pipeline
 
-    QWEN = Qwen3TTSModel.from_pretrained(
-        snapshot_download(QWEN_ID),
-        device_map="cuda",
-        dtype=torch.bfloat16,
-        attn_implementation="sdpa",
-    )
+    for engine in ENGINES.values():
+        engine.load()
     DESIGN = Qwen3TTSModel.from_pretrained(
         snapshot_download(DESIGN_ID),
         device_map="cuda",
@@ -120,42 +114,39 @@ def transcribe(ref_path):
 # --------------------------------------------------------------------------------------
 # Generation
 # --------------------------------------------------------------------------------------
-def validate(text, ref_path, ref_text, xvec_only):
+def validate(model, text, ref_path, ref_text, xvec_only):
     if not ref_path:
         raise gr.Error("Upload or record a reference clip first.")
     if not (text or "").strip():
         raise gr.Error("Type something for the cloned voice to say.")
     if len(text) > MAX_CHARS:
         raise gr.Error(f"Script is {len(text)} characters. Keep it under {MAX_CHARS} per run.")
-    if not xvec_only and not (ref_text or "").strip():
+    if needs_transcript(model, xvec_only) and not (ref_text or "").strip():
         raise gr.Error("The reference transcript is empty. Wait for Whisper or type it in.")
 
 
-def gpu_seconds(text, *_):
+def speech_seconds(text):
     audio_s = max(5.0, len((text or "").split()) / 2.5)  # ~150 words per minute
     return int(min(max(20 + 0.8 * audio_s, 30), 180))
 
 
+def gpu_seconds(model, text, *_):
+    return speech_seconds(text)
+
+
 @spaces.GPU(duration=gpu_seconds)
-def synthesise(text, ref_path, ref_text, seed, xvec_only, temperature):
+def synthesise(model, text, ref_path, ref_text, seed, xvec_only, temperature):
     seed = int(seed) if seed is not None and int(seed) >= 0 else int(np.random.randint(0, 2**31 - 1))
     seed_everything(seed)
+    engine = get_engine(model)
     t0 = time.time()
     try:
         if DRY_RUN:
-            sr = 24000
+            sr = engine.sample_rate
             wav = 0.2 * np.sin(2 * np.pi * 440 * np.linspace(0, 1.0, sr, endpoint=False))
         else:
-            wavs, sr = QWEN.generate_voice_clone(
-                text=text.strip(),
-                language="English",
-                ref_audio=ref_path,
-                ref_text=None if xvec_only else (ref_text or "").strip(),
-                x_vector_only_mode=bool(xvec_only),
-                temperature=float(temperature),
-                max_new_tokens=2048,
-            )
-            wav = wavs[0]
+            prompt = engine.prompt(ref_path, (ref_text or "").strip(), xvec_only)
+            wav, sr = engine.speak(text.strip(), prompt, seed, float(temperature))
     except Exception as exc:
         traceback.print_exc()
         raise gr.Error(f"Generation failed: {type(exc).__name__}: {exc}")
@@ -163,7 +154,7 @@ def synthesise(text, ref_path, ref_text, seed, xvec_only, temperature):
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
     wav = np.asarray(wav).reshape(-1)
-    status = f"Seed **{seed}** · {len(wav) / sr:.1f} s of audio in {time.time() - t0:.1f} s"
+    status = f"{engine.name} · seed **{seed}** · {len(wav) / sr:.1f} s of audio in {time.time() - t0:.1f} s"
     return (int(sr), to_int16(wav)), status, seed
 
 
@@ -203,7 +194,7 @@ def validate_design(description, sample_text):
 
 
 def design_gpu_seconds(description, sample_text, *_):
-    return gpu_seconds(sample_text)
+    return speech_seconds(sample_text)
 
 
 @spaces.GPU(duration=design_gpu_seconds)
@@ -399,32 +390,22 @@ def chunk_jobs(jobs, budget=150):
 
 
 @spaces.GPU(duration=dialogue_seconds)
-def dialogue_gpu(jobs, temperature, xvec_only):
+def dialogue_gpu(jobs, model, temperature, xvec_only):
     """Generate each line with its own seed, reusing one prepared prompt per voice."""
+    engine = get_engine(model)
     out, prompts = [], {}
     try:
         for j in jobs:
             seed_everything(j["seed"])
             if DRY_RUN:
-                sr = 24000
+                sr = engine.sample_rate
                 n = int(sr * max(0.8, len(j["text"].split()) / 2.5))
                 wav = 0.2 * np.sin(2 * np.pi * (200 + 70 * j["slot"]) * np.arange(n) / sr)
             else:
                 key = (j["ref_path"], j["ref_text"], bool(xvec_only))
                 if key not in prompts:
-                    prompts[key] = QWEN.create_voice_clone_prompt(
-                        ref_audio=j["ref_path"],
-                        ref_text=None if xvec_only else j["ref_text"],
-                        x_vector_only_mode=bool(xvec_only),
-                    )[0]
-                wavs, sr = QWEN.generate_voice_clone(
-                    text=j["text"],
-                    language="English",
-                    voice_clone_prompt=[prompts[key]],
-                    temperature=float(temperature),
-                    max_new_tokens=2048,
-                )
-                wav = wavs[0]
+                    prompts[key] = engine.prompt(j["ref_path"], j["ref_text"], xvec_only)
+                wav, sr = engine.speak(j["text"], prompts[key], j["seed"], float(temperature))
             out.append((np.asarray(wav, dtype=np.float32).reshape(-1), int(sr)))
     except Exception as exc:
         traceback.print_exc()
@@ -491,7 +472,7 @@ def build_scene_files(scene, fmt):
     return str(full_path), download, len(full) / sr
 
 
-def make_scene(script, gap, base_seed, fmt, temperature, xvec_only, n_visible, *slot_values):
+def make_scene(model, script, gap, base_seed, fmt, temperature, xvec_only, n_visible, *slot_values):
     """Generate every line of the script, then assemble the scene. Streams progress."""
     n_visible = int(n_visible)
     names = [(v or "").strip() for v in slot_values[0:MAX_SPEAKERS]][:n_visible]
@@ -510,7 +491,7 @@ def make_scene(script, gap, base_seed, fmt, temperature, xvec_only, n_visible, *
     for slot in sorted({s["slot"] for s in lines}):
         if not refs[slot]:
             raise gr.Error(f"{names[slot]} has no voice yet. Upload a clip or pick one from the Library.")
-        if not xvec_only and not texts[slot]:
+        if needs_transcript(model, xvec_only) and not texts[slot]:
             raise gr.Error(f"{names[slot]}'s transcript is empty. Wait for Whisper or type it in.")
 
     base = int(base_seed) if base_seed is not None and int(base_seed) >= 0 else None
@@ -520,16 +501,17 @@ def make_scene(script, gap, base_seed, fmt, temperature, xvec_only, n_visible, *
                    seed=(base + i) if base is not None else int(np.random.randint(0, 2**31 - 1)))
         jobs.append({k: seg[k] for k in ("text", "slot", "ref_path", "ref_text", "seed")})
 
-    scene = {"dir": tempfile.mkdtemp(prefix="scene-"), "gap": float(gap), "sr": 24000, "segments": segments}
+    scene = {"dir": tempfile.mkdtemp(prefix="scene-"), "gap": float(gap), "sr": get_engine(model).sample_rate,
+             "model": model, "segments": segments}
     t0, done = time.time(), 0
     for chunk in chunk_jobs(jobs):
         yield f"Generating lines {done + 1} to {done + len(chunk)} of {len(jobs)}...", gr.update(), gr.update(), gr.update()
-        for (wav, sr), seg in zip(dialogue_gpu(chunk, temperature, xvec_only), lines[done:done + len(chunk)]):
+        for (wav, sr), seg in zip(dialogue_gpu(chunk, model, temperature, xvec_only), lines[done:done + len(chunk)]):
             scene["sr"] = sr
             save_line(scene["dir"], seg, wav, sr)
         done += len(chunk)
     full_path, download, dur = build_scene_files(scene, fmt)
-    status = (f"**{len(jobs)} lines**, {len({s['slot'] for s in lines})} voices · {dur:.1f} s of audio in "
+    status = (f"{get_engine(model).name} · **{len(jobs)} lines**, {len({s['slot'] for s in lines})} voices · {dur:.1f} s of audio in "
               f"{time.time() - t0:.0f} s. Not happy with a line? Redo just that one below.")
     yield status, full_path, download, scene
 
@@ -541,7 +523,8 @@ def redo_line(scene, n, temperature, xvec_only, fmt):
     seg = next(s for s in scene["segments"] if s["type"] == "line" and s["n"] == n)
     seg["seed"] = int(np.random.randint(0, 2**31 - 1))
     job = {k: seg[k] for k in ("text", "slot", "ref_path", "ref_text", "seed")}
-    (wav, sr), = dialogue_gpu([job], temperature, xvec_only)
+    # The scene's own model, even if another is picked by now: the lines have to share a sample rate.
+    (wav, sr), = dialogue_gpu([job], scene["model"], temperature, xvec_only)
     save_line(scene["dir"], seg, wav, sr)
     full_path, download, dur = build_scene_files(scene, fmt)
     return scene, full_path, download, f"Redid line **{n}** ({seg['speaker']}) with seed {seg['seed']}."
@@ -614,52 +597,26 @@ def validate_mix(a, b, sample_text):
         raise gr.Error(f"Sample line is {len(sample_text)} characters. Keep it under {MAX_SAMPLE_CHARS}.")
 
 
-def mix_gpu_seconds(a, b, blend, sample_text, *_):
-    return min(gpu_seconds(sample_text) + 10, 180)
-
-
-def blend_embeddings(ea, eb, w):
-    """Blend the two directions evenly (so neither voice dominates just by having a bigger vector),
-    then give the result the in-between length, so a 50/50 mix isn't flatter than either voice."""
-    fa, fb = ea.float(), eb.float()
-    na, nb = fa.norm().clamp_min(1e-6), fb.norm().clamp_min(1e-6)
-    mixed = (1 - w) * fa / na + w * fb / nb
-    target = (1 - w) * na + w * nb
-    mixed = mixed * (target / mixed.norm().clamp_min(1e-6))
-    return mixed.to(dtype=ea.dtype, device=ea.device)
+def mix_gpu_seconds(model, a, b, blend, sample_text, *_):
+    return min(speech_seconds(sample_text) + 10, 180)
 
 
 @spaces.GPU(duration=mix_gpu_seconds)
-def mix_voice(a, b, blend, sample_text, seed, temperature):
+def mix_voice(model, a, b, blend, sample_text, seed, temperature):
     """Speak the sample line with a blend of Voice A and Voice B."""
     w = float(blend) / 100.0
+    engine = get_engine(model)
     seed = int(seed) if seed is not None and int(seed) >= 0 else int(np.random.randint(0, 2**31 - 1))
     seed_everything(seed)
     t0 = time.time()
     try:
         if DRY_RUN:
-            sr = 24000
+            sr = engine.sample_rate
             freq = 180 * (1 - w) + 300 * w
             wav = 0.2 * np.sin(2 * np.pi * freq * np.linspace(0, 5.0, 5 * sr, endpoint=False))
         else:
-            from qwen_tts import VoiceClonePromptItem
-
-            pa, pb = QWEN.create_voice_clone_prompt(ref_audio=[a["path"], b["path"]], x_vector_only_mode=True)
-            item = VoiceClonePromptItem(
-                ref_code=None,
-                ref_spk_embedding=blend_embeddings(pa.ref_spk_embedding, pb.ref_spk_embedding, w),
-                x_vector_only_mode=True,
-                icl_mode=False,
-                ref_text=None,
-            )
-            wavs, sr = QWEN.generate_voice_clone(
-                text=sample_text.strip(),
-                language="English",
-                voice_clone_prompt=[item],
-                temperature=float(temperature),
-                max_new_tokens=2048,
-            )
-            wav = wavs[0]
+            prompt = engine.mix_prompt(a["path"], b["path"], w)
+            wav, sr = engine.speak(sample_text.strip(), prompt, seed, float(temperature))
     except Exception as exc:
         traceback.print_exc()
         raise gr.Error(f"Mix failed: {type(exc).__name__}: {exc}")
@@ -670,7 +627,7 @@ def mix_voice(a, b, blend, sample_text, seed, temperature):
     path = Path(tempfile.gettempdir()) / f"mix-{uuid.uuid4().hex[:10]}.wav"
     sf.write(path, wav, int(sr), subtype="PCM_16")
     recipe = f"{100 - int(blend)}% {a['name']} + {int(blend)}% {b['name']}"
-    status = (f"{recipe} · seed **{seed}** · {len(wav) / sr:.1f} s in {time.time() - t0:.1f} s. "
+    status = (f"{engine.name} · {recipe} · seed **{seed}** · {len(wav) / sr:.1f} s in {time.time() - t0:.1f} s. "
               "Like it? Save it, so this take becomes the voice's reference.")
     return (int(sr), to_int16(wav)), {"path": str(path), "text": sample_text.strip(), "recipe": recipe}, status
 
@@ -695,80 +652,11 @@ def example_script(*names):
 # --------------------------------------------------------------------------------------
 # UI
 # --------------------------------------------------------------------------------------
-THEME = gr.themes.Base(
-    primary_hue="violet",
-    neutral_hue="zinc",
-    radius_size="lg",
-    font=[gr.themes.GoogleFont("Inter"), "ui-sans-serif", "system-ui", "sans-serif"],
-    font_mono=[gr.themes.GoogleFont("JetBrains Mono"), "ui-monospace", "monospace"],
-).set(
-    body_background_fill_dark="#0b0b0f",
-    background_fill_primary_dark="#0b0b0f",
-    background_fill_secondary_dark="#141419",
-    block_background_fill_dark="#141419",
-    block_border_color_dark="#26262e",
-    input_background_fill_dark="#17171d",
-    border_color_primary_dark="#2a2a33",
-    button_primary_background_fill_dark="linear-gradient(135deg, #8b5cf6, #6d28d9)",
-    button_primary_background_fill_hover_dark="linear-gradient(135deg, #a78bfa, #7c3aed)",
-    button_primary_text_color_dark="#ffffff",
-    color_accent_soft_dark="#2e1f4f",
-)
+def pick_model(model):
+    """What changes on the page with the model: its description, usual temperature, and Qwen's own setting."""
+    engine = get_engine(model)
+    return engine.summary, engine.temperature, gr.update(visible=engine.uses_transcript)
 
-CSS = """
-.gradio-container, .gradio-container main, .gradio-container .fillable {
-  max-width: 1040px !important; width: 100% !important; margin: 0 auto !important; }
-.gradio-container { padding-top: 12px !important; }
-footer { opacity: 0.35; }
-#header { text-align: center; padding: 8px 0 4px; }
-#header h1 { font-size: 1.45rem; font-weight: 650; letter-spacing: -0.02em; margin: 0 0 6px; }
-#header p { margin: 0; font-size: 0.86rem; color: #a1a1aa; }
-#header a { color: #c4b5fd; text-decoration: none; }
-#header a:hover { text-decoration: underline; }
-#header p.links { margin-top: 4px; }
-#header .pill { display: inline-block; margin-top: 10px; padding: 3px 12px; border-radius: 999px;
-  font-size: 0.74rem; color: #c4b5fd; background: #2e1f4f; border: 1px solid #4c1d95; }
-.section-title { font-size: 0.8rem !important; text-transform: uppercase; letter-spacing: 0.08em;
-  color: #a1a1aa !important; margin: 0 0 4px !important; }
-.hint, .hint p { font-size: 0.8rem !important; color: #a1a1aa !important; }
-#status, #design-status { font-size: 0.84rem; color: #d4d4d8; min-height: 1.4em; }
-#generate, #design-btn { min-height: 48px; }
-#tabs > .tab-wrapper button { font-size: 0.9rem; letter-spacing: 0.02em; }
-#voice-chips { flex-wrap: wrap !important; gap: 6px !important; }
-#voice-chips .chip { flex: 0 0 auto !important; width: auto !important; min-width: 0 !important;
-  border-radius: 999px !important; font-size: 0.8rem !important; padding: 4px 12px !important; }
-#voice-chips .chip:hover { border-color: #8b5cf6 !important; color: #e9d5ff !important; }
-.speaker-slot { border: 1px solid #26262e; border-radius: 12px; padding: 10px !important; background: #101014; }
-#dlg-status { font-size: 0.84rem; color: #d4d4d8; min-height: 1.4em; }
-#dlg-generate { min-height: 48px; }
-.line-row { border-bottom: 1px solid #1f1f27; padding: 4px 0 !important; align-items: center !important; }
-.line-text { flex: 3 1 0 !important; font-size: 0.86rem; }
-.line-audio { flex: 2 1 0 !important; min-width: 220px !important; }
-.line-redo { flex: 0 0 auto !important; min-width: 70px !important; }
-"""
-
-PAGE_JS = """
-() => {
-  const url = new URL(window.location);
-  if (url.searchParams.get('__theme') !== 'dark') {
-    url.searchParams.set('__theme', 'dark');
-    window.location.replace(url.href);
-  }
-}
-"""
-
-HEADER = f"""
-<div id="header">
-  <h1>Voice Clone Lab</h1>
-  <p>Clone a voice from one short clip, design a new one from a description, and keep the keepers in your library.</p>
-  <p class="links">
-    <a href="https://huggingface.co/{QWEN_ID}" target="_blank">Qwen3-TTS 1.7B</a> ·
-    <a href="https://huggingface.co/{DESIGN_ID}" target="_blank">VoiceDesign</a> ·
-    <a href="https://huggingface.co/{WHISPER_ID}" target="_blank">Whisper turbo</a>
-  </p>
-  <span class="pill">ZeroGPU · English</span>
-</div>
-"""
 
 EXAMPLES = [
     "Right, here's the thing. I never meant to start a band, but the amp was free and the neighbours were out.",
@@ -782,233 +670,248 @@ with gr.Blocks(title="Voice Clone Lab") as demo:
     design_state = gr.State(None)
     last_seed = gr.State(None)
 
-    gr.HTML(HEADER)
+    with gr.Row(elem_id="top"):
+        gr.Markdown("# Voice Clone Lab", elem_id="title")
+        with gr.Row(elem_id="openers"):
+            openers = {name: gr.Button(label, size="sm", min_width=0, elem_id=f"open-{name}")
+                       for name, label in (("models", "Models"), ("settings", "Settings"))}
+    with gr.Row(elem_id="page"):
+        with gr.Column(scale=1, min_width=0, elem_id="main"):
+            with gr.Row(elem_id="model-bar"):
+                model = gr.Dropdown([(e.name, key) for key, e in ENGINES.items()], value=DEFAULT_ENGINE,
+                                    label="Voice model", info="For Clone, Mix and Dialogue", scale=2, elem_id="model")
+                model_note = gr.Markdown(get_engine(DEFAULT_ENGINE).summary, elem_id="model-note")
+            with gr.Tabs(elem_id="tabs") as tabs:
+                # ---------------- Clone ----------------
+                with gr.Tab("Clone", id="clone"):
+                    with gr.Row(equal_height=False):
+                        with gr.Column(scale=1):
+                            gr.Markdown("Reference voice", elem_classes="section-title")
+                            ref_audio = gr.Audio(
+                                label="Upload or record 10 to 20 s of clean speech",
+                                sources=["upload", "microphone"], type="filepath",
+                            )
+                            ref_info = gr.Markdown(elem_classes="hint")
+                            ref_text = gr.Textbox(
+                                label="Exact transcript of the reference", lines=3,
+                                placeholder="Filled in by Whisper after upload. Fix any misheard words: accuracy matters.",
+                            )
+                            retranscribe = gr.Button("Re-run Whisper", size="sm", variant="secondary")
+                        with gr.Column(scale=1):
+                            gr.Markdown("Script", elem_classes="section-title")
+                            text = gr.Textbox(label="What the cloned voice should say", lines=7, max_length=MAX_CHARS,
+                                              placeholder="Type or paste up to 1,200 characters.")
+                            gr.Examples(examples=[[e] for e in EXAMPLES], inputs=[text], label="Try a line")
+                            with gr.Row(equal_height=True):
+                                seed = gr.Number(value=42, precision=0, label="Seed", scale=3, elem_id="seed-box",
+                                                 info="-1 = random")
+                                keep_seed = gr.Button("Keep last seed", size="sm", variant="secondary", scale=1)
+                            generate = gr.Button("Generate", variant="primary", elem_id="generate", elem_classes="go")
 
-    with gr.Sidebar(open=False, position="right", label="Settings"):
-        gr.Markdown("### Settings")
-        temperature = gr.Slider(0.1, 1.2, value=0.9, step=0.05, label="Temperature",
-                                info="Lower is steadier, higher is more expressive. Used by Clone and Design.")
-        xvec_only = gr.Checkbox(
-            value=False, label="Speaker embedding only",
-            info="Ignores the transcript. More forgiving of a bad transcript, but a looser clone.",
-        )
+                    status = gr.Markdown(elem_id="status", elem_classes="status")
+                    output = gr.Audio(label="Cloned voice", type="numpy", format="wav", interactive=False)
 
-    with gr.Tabs(elem_id="tabs") as tabs:
-        # ---------------- Clone (unchanged) ----------------
-        with gr.Tab("Clone", id="clone"):
-            with gr.Row(equal_height=False):
-                with gr.Column(scale=1):
-                    gr.Markdown("Reference voice", elem_classes="section-title")
-                    ref_audio = gr.Audio(
-                        label="Upload or record 10 to 20 s of clean speech",
-                        sources=["upload", "microphone"], type="filepath",
-                    )
-                    ref_info = gr.Markdown(elem_classes="hint")
-                    ref_text = gr.Textbox(
-                        label="Exact transcript of the reference", lines=3,
-                        placeholder="Filled in by Whisper after upload. Fix any misheard words: accuracy matters.",
-                    )
-                    retranscribe = gr.Button("Re-run Whisper", size="sm", variant="secondary")
-                with gr.Column(scale=1):
-                    gr.Markdown("Script", elem_classes="section-title")
-                    text = gr.Textbox(label="What the cloned voice should say", lines=7, max_length=MAX_CHARS,
-                                      placeholder="Type or paste up to 1,200 characters.")
-                    gr.Examples(examples=[[e] for e in EXAMPLES], inputs=[text], label="Try a line")
-                    with gr.Row(equal_height=True):
-                        seed = gr.Number(value=42, precision=0, label="Seed", scale=3, elem_id="seed-box",
-                                         info="-1 = random")
-                        keep_seed = gr.Button("Keep last seed", size="sm", variant="secondary", scale=1)
-                    generate = gr.Button("Generate", variant="primary", elem_id="generate")
+                # ---------------- Design ----------------
+                with gr.Tab("Design", id="design"):
+                    with gr.Row(equal_height=False):
+                        with gr.Column(scale=1):
+                            gr.Markdown("Describe the voice", elem_classes="section-title")
+                            description = gr.Textbox(
+                                label="Voice description", lines=4,
+                                placeholder="Age, gender, pitch, pace, texture and mood. e.g. 'Gravelly older man, slow and warm, dry humour.'",
+                            )
+                            gr.Markdown("Try a voice", elem_classes="hint")
+                            with gr.Row(elem_classes="chips"):
+                                chips = [(gr.Button(label, size="sm", variant="secondary", elem_classes="chip"), desc)
+                                         for label, desc in DESIGN_EXAMPLES]
+                            gr.Markdown(
+                                "Always uses Qwen3-TTS VoiceDesign, whichever voice model is picked above. Describe how the voice *sounds* (age, pitch, pace, texture, mood). "
+                                "Accents are hit and miss.",
+                                elem_classes="hint",
+                            )
+                        with gr.Column(scale=1):
+                            gr.Markdown("Audition it", elem_classes="section-title")
+                            sample_text = gr.Textbox(
+                                label="Sample line", lines=4, value=DESIGN_SAMPLE, max_length=MAX_SAMPLE_CHARS,
+                                info="About 10 to 15 s of speech. This clip becomes the clone reference.",
+                            )
+                            design_seed = gr.Number(value=-1, precision=0, label="Seed (-1 = random)",
+                                                    info="Random gives a new take each time; note the seed of one you like.")
+                            design_btn = gr.Button("Design voice", variant="primary", elem_id="design-btn", elem_classes="go")
 
-            status = gr.Markdown(elem_id="status")
-            output = gr.Audio(label="Cloned voice", type="numpy", format="wav", interactive=False)
-
-        # ---------------- Design ----------------
-        with gr.Tab("Design", id="design"):
-            with gr.Row(equal_height=False):
-                with gr.Column(scale=1):
-                    gr.Markdown("Describe the voice", elem_classes="section-title")
-                    description = gr.Textbox(
-                        label="Voice description", lines=4,
-                        placeholder="Age, gender, pitch, pace, texture and mood. e.g. 'Gravelly older man, slow and warm, dry humour.'",
-                    )
-                    gr.Markdown("Try a voice", elem_classes="hint")
-                    with gr.Row(elem_id="voice-chips"):
-                        chips = [(gr.Button(label, size="sm", variant="secondary", elem_classes="chip"), desc)
-                                 for label, desc in DESIGN_EXAMPLES]
+                    design_status = gr.Markdown(elem_id="design-status", elem_classes="status")
+                    design_output = gr.Audio(label="Designed voice", type="numpy", format="wav", interactive=False)
+                    to_clone = gr.Button("Use this voice in Clone", variant="secondary")
                     gr.Markdown(
-                        "Tip: describe how the voice *sounds* (age, pitch, pace, texture, mood). "
-                        "Accents are hit and miss.",
+                        "Sends this clip and its exact transcript to the Clone tab as the reference, "
+                        "so every line you generate there keeps this voice.",
                         elem_classes="hint",
                     )
-                with gr.Column(scale=1):
-                    gr.Markdown("Audition it", elem_classes="section-title")
-                    sample_text = gr.Textbox(
-                        label="Sample line", lines=4, value=DESIGN_SAMPLE, max_length=MAX_SAMPLE_CHARS,
-                        info="About 10 to 15 s of speech. This clip becomes the clone reference.",
+                    with gr.Row(equal_height=True, visible=False) as design_save_row:
+                        design_name = gr.Textbox(show_label=False, placeholder="Name this voice, e.g. Old Tam",
+                                                 scale=3, container=False)
+                        save_design_btn = gr.Button("Save to Library", variant="secondary", scale=1)
+                    design_save_status = gr.Markdown(elem_classes="hint")
+
+                # ---------------- Mix ----------------
+                with gr.Tab("Mix", id="mix") as mix_tab:
+                    mix_sides = []  # (source radio, audio, library dropdown, info, state)
+                    with gr.Row(equal_height=False):
+                        for side in ("A", "B"):
+                            with gr.Column(scale=1, elem_classes="speaker-slot"):
+                                gr.Markdown(f"Voice {side}", elem_classes="section-title")
+                                m_source = gr.Radio(["Upload"], value="Upload", show_label=False,
+                                                    container=False)
+                                m_audio = gr.Audio(label="10 to 20 s of clean speech", sources=["upload", "microphone"],
+                                                   type="filepath")
+                                m_lib = gr.Dropdown(choices=[], label="Voice from your Library", visible=False)
+                                m_info = gr.Markdown(elem_classes="hint")
+                                mix_sides.append((m_source, m_audio, m_lib, m_info, gr.State(None)))
+                    mix_blend = gr.Slider(0, 100, value=50, step=5, label="Blend",
+                                          info="0 = all Voice A, 100 = all Voice B. Similar voices blend most convincingly.")
+                    with gr.Row(equal_height=False):
+                        with gr.Column(scale=2):
+                            mix_text = gr.Textbox(label="Sample line", lines=3, value=DESIGN_SAMPLE,
+                                                  max_length=MAX_SAMPLE_CHARS,
+                                                  info="About 10 to 15 s of speech. A take you save becomes the voice's reference.")
+                        with gr.Column(scale=1):
+                            mix_seed = gr.Number(value=-1, precision=0, label="Seed", info="-1 = random")
+                            mix_btn = gr.Button("Mix voices", variant="primary", elem_id="mix-btn", elem_classes="go")
+                    gr.Markdown(
+                        "Mixing blends the two voices' fingerprints, so pitch and tone carry over well, "
+                        "but accent and delivery mostly don't.",
+                        elem_classes="hint",
                     )
-                    design_seed = gr.Number(value=-1, precision=0, label="Seed (-1 = random)",
-                                            info="Random gives a new take each time; note the seed of one you like.")
-                    design_btn = gr.Button("Design voice", variant="primary", elem_id="design-btn")
+                    mix_status = gr.Markdown(elem_id="mix-status", elem_classes="status")
+                    mix_output = gr.Audio(label="Mixed voice", type="numpy", format="wav", interactive=False)
+                    mix_state = gr.State(None)
+                    mix_to_clone = gr.Button("Use in Clone", variant="secondary")
+                    with gr.Row(equal_height=True, visible=False) as mix_save_row:
+                        mix_name = gr.Textbox(show_label=False, placeholder="Name this voice, e.g. Tam and Effie's kid",
+                                              scale=3, container=False)
+                        save_mix_btn = gr.Button("Save to Library", variant="secondary", scale=1)
+                    mix_save_status = gr.Markdown(elem_classes="hint")
 
-            design_status = gr.Markdown(elem_id="design-status")
-            design_output = gr.Audio(label="Designed voice", type="numpy", format="wav", interactive=False)
-            to_clone = gr.Button("Use this voice in Clone", variant="secondary")
-            gr.Markdown(
-                "Sends this clip and its exact transcript to the Clone tab as the reference, "
-                "so every line you generate there keeps this voice.",
-                elem_classes="hint",
-            )
-            with gr.Row(equal_height=True, visible=False) as design_save_row:
-                design_name = gr.Textbox(show_label=False, placeholder="Name this voice, e.g. Old Tam",
-                                         scale=3, container=False)
-                save_design_btn = gr.Button("Save to Library", variant="secondary", scale=1)
-            design_save_status = gr.Markdown(elem_classes="hint")
+                # ---------------- Dialogue ----------------
+                with gr.Tab("Dialogue", id="dialogue") as dialogue_tab:
+                    n_speakers = gr.State(2)
+                    slot_boxes, slot_names, slot_sources, slot_audios, slot_libs = [], [], [], [], []
+                    slot_infos, slot_texts, slot_states = [], [], []
+                    gr.Markdown("Speakers", elem_classes="section-title")
+                    for row in range(MAX_SPEAKERS // 2):
+                        with gr.Row(equal_height=False):
+                            for i in (2 * row, 2 * row + 1):
+                                with gr.Column(visible=i < 2, elem_classes="speaker-slot") as box:
+                                    name = gr.Textbox(value=default_name(i), label="Name (use it in the script)",
+                                                      max_lines=1)
+                                    source = gr.Radio(["Upload"], value="Upload", show_label=False,
+                                                      container=False)
+                                    audio = gr.Audio(label="10 to 20 s of clean speech", sources=["upload", "microphone"],
+                                                     type="filepath")
+                                    lib = gr.Dropdown(choices=[], label="Voice from your Library", visible=False)
+                                    info = gr.Markdown(elem_classes="hint")
+                                    transcript = gr.Textbox(label="Exact transcript", lines=2,
+                                                            placeholder="Filled in automatically. Fix any misheard words.")
+                                slot_boxes.append(box); slot_names.append(name); slot_sources.append(source)
+                                slot_audios.append(audio); slot_libs.append(lib); slot_infos.append(info)
+                                slot_texts.append(transcript); slot_states.append(gr.State(None))
+                    with gr.Row():
+                        add_speaker = gr.Button("+ Add speaker", size="sm", variant="secondary")
+                        remove_speaker = gr.Button("- Remove speaker", size="sm", variant="secondary")
 
-        # ---------------- Mix ----------------
-        with gr.Tab("Mix", id="mix") as mix_tab:
-            mix_sides = []  # (source radio, audio, library dropdown, info, state)
-            with gr.Row(equal_height=False):
-                for side in ("A", "B"):
-                    with gr.Column(scale=1, elem_classes="speaker-slot"):
-                        gr.Markdown(f"Voice {side}", elem_classes="section-title")
-                        m_source = gr.Radio(["Upload"], value="Upload", show_label=False,
-                                            container=False)
-                        m_audio = gr.Audio(label="10 to 20 s of clean speech", sources=["upload", "microphone"],
-                                           type="filepath")
-                        m_lib = gr.Dropdown(choices=[], label="Voice from your Library", visible=False)
-                        m_info = gr.Markdown(elem_classes="hint")
-                        mix_sides.append((m_source, m_audio, m_lib, m_info, gr.State(None)))
-            mix_blend = gr.Slider(0, 100, value=50, step=5, label="Blend",
-                                  info="0 = all Voice A, 100 = all Voice B. Similar voices blend most convincingly.")
-            with gr.Row(equal_height=False):
-                with gr.Column(scale=2):
-                    mix_text = gr.Textbox(label="Sample line", lines=3, value=DESIGN_SAMPLE,
-                                          max_length=MAX_SAMPLE_CHARS,
-                                          info="About 10 to 15 s of speech. A take you save becomes the voice's reference.")
-                with gr.Column(scale=1):
-                    mix_seed = gr.Number(value=-1, precision=0, label="Seed", info="-1 = random")
-                    mix_btn = gr.Button("Mix voices", variant="primary", elem_id="mix-btn")
-            gr.Markdown(
-                "Mixing blends the two voices' fingerprints, so pitch and tone carry over well, "
-                "but accent and delivery mostly don't.",
-                elem_classes="hint",
-            )
-            mix_status = gr.Markdown(elem_id="mix-status")
-            mix_output = gr.Audio(label="Mixed voice", type="numpy", format="wav", interactive=False)
-            mix_state = gr.State(None)
-            mix_to_clone = gr.Button("Use in Clone", variant="secondary")
-            with gr.Row(equal_height=True, visible=False) as mix_save_row:
-                mix_name = gr.Textbox(show_label=False, placeholder="Name this voice, e.g. Tam and Effie's kid",
-                                      scale=3, container=False)
-                save_mix_btn = gr.Button("Save to Library", variant="secondary", scale=1)
-            mix_save_status = gr.Markdown(elem_classes="hint")
+                    gr.Markdown("Script", elem_classes="section-title")
+                    dlg_script = gr.Textbox(
+                        label="Dialogue script", lines=10, max_length=MAX_DIALOGUE_CHARS,
+                        placeholder="[Voice 1] Right then. Are we doing this or not?\n[Voice 2] Aye, but quietly.\n[pause 1s]\n[1] Quietly. Got it.",
+                    )
+                    gr.Markdown(
+                        "Start each line with a speaker tag: their name, like `[Voice 1]`, or their number, like `[1]`. "
+                        "A line with no tag carries on with the last speaker. `[pause 2s]` adds a gap.",
+                        elem_classes="hint",
+                    )
+                    dlg_example = gr.Button("Insert an example script", size="sm", variant="secondary")
+                    with gr.Row(equal_height=True):
+                        dlg_gap = gr.Slider(0.0, 2.0, value=0.4, step=0.05, label="Gap between lines (s)")
+                        dlg_seed = gr.Number(value=-1, precision=0, label="Seed", info="-1 = random")
+                        dlg_format = gr.Radio([FORMAT_WAV, FORMAT_ZIP], value=FORMAT_WAV, label="Download as")
+                    dlg_generate = gr.Button("Generate scene", variant="primary", elem_id="dlg-generate", elem_classes="go")
+                    dlg_status = gr.Markdown(elem_id="dlg-status", elem_classes="status")
+                    dlg_audio = gr.Audio(label="Scene", type="filepath", interactive=False)
+                    dlg_file = gr.File(label="Download", interactive=False)
+                    scene_state = gr.State(None)
 
-        # ---------------- Dialogue ----------------
-        with gr.Tab("Dialogue", id="dialogue") as dialogue_tab:
-            n_speakers = gr.State(2)
-            slot_boxes, slot_names, slot_sources, slot_audios, slot_libs = [], [], [], [], []
-            slot_infos, slot_texts, slot_states = [], [], []
-            gr.Markdown("Speakers", elem_classes="section-title")
-            for row in range(MAX_SPEAKERS // 2):
-                with gr.Row(equal_height=False):
-                    for i in (2 * row, 2 * row + 1):
-                        with gr.Column(visible=i < 2, elem_classes="speaker-slot") as box:
-                            name = gr.Textbox(value=default_name(i), label="Name (use it in the script)",
-                                              max_lines=1)
-                            source = gr.Radio(["Upload"], value="Upload", show_label=False,
-                                              container=False)
-                            audio = gr.Audio(label="10 to 20 s of clean speech", sources=["upload", "microphone"],
-                                             type="filepath")
-                            lib = gr.Dropdown(choices=[], label="Voice from your Library", visible=False)
-                            info = gr.Markdown(elem_classes="hint")
-                            transcript = gr.Textbox(label="Exact transcript", lines=2,
-                                                    placeholder="Filled in automatically. Fix any misheard words.")
-                        slot_boxes.append(box); slot_names.append(name); slot_sources.append(source)
-                        slot_audios.append(audio); slot_libs.append(lib); slot_infos.append(info)
-                        slot_texts.append(transcript); slot_states.append(gr.State(None))
-            with gr.Row():
-                add_speaker = gr.Button("+ Add speaker", size="sm", variant="secondary")
-                remove_speaker = gr.Button("- Remove speaker", size="sm", variant="secondary")
+                    gr.Markdown("Lines", elem_classes="section-title")
 
-            gr.Markdown("Script", elem_classes="section-title")
-            dlg_script = gr.Textbox(
-                label="Dialogue script", lines=10, max_length=MAX_DIALOGUE_CHARS,
-                placeholder="[Voice 1] Right then. Are we doing this or not?\n[Voice 2] Aye, but quietly.\n[pause 1s]\n[1] Quietly. Got it.",
-            )
-            gr.Markdown(
-                "Start each line with a speaker tag: their name, like `[Voice 1]`, or their number, like `[1]`. "
-                "A line with no tag carries on with the last speaker. `[pause 2s]` adds a gap.",
-                elem_classes="hint",
-            )
-            dlg_example = gr.Button("Insert an example script", size="sm", variant="secondary")
-            with gr.Row(equal_height=True):
-                dlg_gap = gr.Slider(0.0, 2.0, value=0.4, step=0.05, label="Gap between lines (s)")
-                dlg_seed = gr.Number(value=-1, precision=0, label="Seed", info="-1 = random")
-                dlg_format = gr.Radio([FORMAT_WAV, FORMAT_ZIP], value=FORMAT_WAV, label="Download as")
-            dlg_generate = gr.Button("Generate scene", variant="primary", elem_id="dlg-generate")
-            dlg_status = gr.Markdown(elem_id="dlg-status")
-            dlg_audio = gr.Audio(label="Scene", type="filepath", interactive=False)
-            dlg_file = gr.File(label="Download", interactive=False)
-            scene_state = gr.State(None)
+                    @gr.render(inputs=scene_state)
+                    def render_lines(scene):
+                        if not scene:
+                            gr.Markdown("Each line appears here after you generate, with its own Redo button.",
+                                        elem_classes="hint")
+                            return
+                        for seg in scene["segments"]:
+                            if seg["type"] != "line":
+                                continue
+                            with gr.Row(equal_height=True, elem_classes="line-row"):
+                                gr.Markdown(f"**{seg['n']:02d} · {seg['speaker']}**  \n{seg['text']}", elem_classes="line-text")
+                                gr.Audio(seg["path"], show_label=False, interactive=False, type="filepath",
+                                         elem_classes="line-audio")
+                                redo = gr.Button("Redo", size="sm", variant="secondary", elem_classes="line-redo")
+                                redo.click(
+                                    lambda sc, t, x, f, n=seg["n"]: redo_line(sc, n, t, x, f),
+                                    [scene_state, temperature, xvec_only, dlg_format],
+                                    [scene_state, dlg_audio, dlg_file, dlg_status],
+                                )
 
-            gr.Markdown("Lines", elem_classes="section-title")
+                # ---------------- Library ----------------
+                with gr.Tab("Library", id="library"):
+                    lib_locked = gr.Markdown(
+                        f"The Library is only for this Space's owner (`{OWNER}`). Clone, Design, Mix and Dialogue all work "
+                        "with your own clips.",
+                        elem_classes="hint",
+                    )
+                    with gr.Column(visible=False) as lib_panel:
+                        lib_status = gr.Markdown(elem_classes="hint")
+                        with gr.Row(equal_height=False):
+                            with gr.Column(scale=3):
+                                gr.Markdown("Your voices", elem_classes="section-title")
+                                with gr.Row(equal_height=True):
+                                    voice_pick = gr.Dropdown(choices=[], label="Saved voice", scale=4)
+                                    lib_refresh_btn = gr.Button("Refresh", size="sm", variant="secondary", scale=1)
+                                lib_preview = gr.Audio(label="Reference clip", type="filepath", interactive=False)
+                                lib_details = gr.Markdown(elem_classes="hint")
+                                load_btn = gr.Button("Load into Clone", variant="primary", elem_id="load-btn", elem_classes="go")
+                                with gr.Row(equal_height=True):
+                                    del_confirm = gr.Checkbox(label="Yes, delete this voice", value=False, scale=2)
+                                    del_btn = gr.Button("Delete", variant="stop", size="sm", scale=1)
+                            with gr.Column(scale=2):
+                                gr.Markdown("Save a voice", elem_classes="section-title")
+                                clone_save_name = gr.Textbox(label="Name", placeholder="e.g. Narrator, Effie, Old Tam")
+                                save_clone_btn = gr.Button("Save the Clone tab's current reference", variant="secondary")
+                                gr.Markdown(
+                                    "Saves the reference clip and transcript that are loaded in the Clone tab right now. "
+                                    "Designed voices can be saved straight from the Design tab.",
+                                    elem_classes="hint",
+                                )
+                    if ON_SPACE:
+                        gr.LoginButton("Owner sign-in", size="sm", variant="secondary")
 
-            @gr.render(inputs=scene_state)
-            def render_lines(scene):
-                if not scene:
-                    gr.Markdown("Each line appears here after you generate, with its own Redo button.",
-                                elem_classes="hint")
-                    return
-                for seg in scene["segments"]:
-                    if seg["type"] != "line":
-                        continue
-                    with gr.Row(equal_height=True, elem_classes="line-row"):
-                        gr.Markdown(f"**{seg['n']:02d} · {seg['speaker']}**  \n{seg['text']}", elem_classes="line-text")
-                        gr.Audio(seg["path"], show_label=False, interactive=False, type="filepath",
-                                 elem_classes="line-audio")
-                        redo = gr.Button("Redo", size="sm", variant="secondary", elem_classes="line-redo")
-                        redo.click(
-                            lambda sc, t, x, f, n=seg["n"]: redo_line(sc, n, t, x, f),
-                            [scene_state, temperature, xvec_only, dlg_format],
-                            [scene_state, dlg_audio, dlg_file, dlg_status],
-                        )
+            gr.Markdown("A Space for voice experiments. Only clone voices you own or have permission to use.",
+                        elem_classes="hint")
 
-        # ---------------- Library ----------------
-        with gr.Tab("Library", id="library"):
-            lib_locked = gr.Markdown(
-                f"The Library is only for this Space's owner (`{OWNER}`). Clone, Design, Mix and Dialogue all work "
-                "with your own clips.",
-                elem_classes="hint",
-            )
-            with gr.Column(visible=False) as lib_panel:
-                lib_status = gr.Markdown(elem_classes="hint")
-                with gr.Row(equal_height=False):
-                    with gr.Column(scale=3):
-                        gr.Markdown("Your voices", elem_classes="section-title")
-                        with gr.Row(equal_height=True):
-                            voice_pick = gr.Dropdown(choices=[], label="Saved voice", scale=4)
-                            lib_refresh_btn = gr.Button("Refresh", size="sm", variant="secondary", scale=1)
-                        lib_preview = gr.Audio(label="Reference clip", type="filepath", interactive=False)
-                        lib_details = gr.Markdown(elem_classes="hint")
-                        load_btn = gr.Button("Load into Clone", variant="primary", elem_id="load-btn")
-                        with gr.Row(equal_height=True):
-                            del_confirm = gr.Checkbox(label="Yes, delete this voice", value=False, scale=2)
-                            del_btn = gr.Button("Delete", variant="stop", size="sm", scale=1)
-                    with gr.Column(scale=2):
-                        gr.Markdown("Save a voice", elem_classes="section-title")
-                        clone_save_name = gr.Textbox(label="Name", placeholder="e.g. Narrator, Effie, Old Tam")
-                        save_clone_btn = gr.Button("Save the Clone tab's current reference", variant="secondary")
-                        gr.Markdown(
-                            "Saves the reference clip and transcript that are loaded in the Clone tab right now. "
-                            "Designed voices can be saved straight from the Design tab.",
-                            elem_classes="hint",
-                        )
-            if ON_SPACE:
-                gr.LoginButton("Owner sign-in", size="sm", variant="secondary")
-
-    gr.Markdown("A Space for voice experiments. Only clone voices you own or have permission to use.",
-                elem_classes="hint")
+        with gr.Column(scale=0, min_width=0, elem_id="side"):
+            close_button = gr.Button("Close panel", size="sm", elem_id="close-panel")
+            with gr.Column(elem_id="models-panel", elem_classes="side-panel"):
+                gr.Markdown("## Models")
+                gr.HTML(models_html(), padding=False)
+            with gr.Column(elem_id="settings-panel", elem_classes="side-panel"):
+                gr.Markdown("## Settings")
+                temperature = gr.Slider(0.1, 1.2, value=get_engine(DEFAULT_ENGINE).temperature, step=0.05, label="Temperature",
+                                        info="Lower is steadier, higher is more expressive. Used on every tab. "
+                                             "Changing the model sets it to that model's usual value.")
+                xvec_only = gr.Checkbox(
+                    value=False, label="Speaker embedding only",
+                    info="Ignores the transcript. More forgiving of a bad transcript, but a looser clone.",
+                )
 
     # Clean the reference, then transcribe the cleaned clip so the transcript matches the audio.
     for trigger in (ref_audio.upload, ref_audio.stop_recording):
@@ -1016,8 +919,13 @@ with gr.Blocks(title="Voice Clone Lab") as demo:
     ref_audio.clear(lambda: (None, "", ""), None, [ref_state, ref_info, ref_text])
     retranscribe.click(transcribe, ref_state, ref_text)
 
-    generate.click(validate, [text, ref_state, ref_text, xvec_only], None).success(
-        synthesise, [text, ref_state, ref_text, seed, xvec_only, temperature], [output, status, last_seed]
+    for name, button in openers.items():
+        button.click(None, js=f"() => window.voiceLabPanel('{name}')")
+    close_button.click(None, js="() => window.voiceLabPanel('')")
+    model.change(pick_model, model, [model_note, temperature, xvec_only], show_progress="hidden")
+
+    generate.click(validate, [model, text, ref_state, ref_text, xvec_only], None).success(
+        synthesise, [model, text, ref_state, ref_text, seed, xvec_only, temperature], [output, status, last_seed]
     )
     keep_seed.click(keep_last_seed, last_seed, seed, show_progress="hidden")
 
@@ -1065,7 +973,7 @@ with gr.Blocks(title="Voice Clone Lab") as demo:
     dlg_example.click(example_script, slot_names, dlg_script, queue=False)
     dlg_generate.click(
         make_scene,
-        [dlg_script, dlg_gap, dlg_seed, dlg_format, temperature, xvec_only, n_speakers,
+        [model, dlg_script, dlg_gap, dlg_seed, dlg_format, temperature, xvec_only, n_speakers,
          *slot_names, *slot_states, *slot_texts],
         [dlg_status, dlg_audio, dlg_file, scene_state],
     )
@@ -1083,7 +991,7 @@ with gr.Blocks(title="Voice Clone Lab") as demo:
             m_source, [m_audio, m_lib, m_state, m_info], **quiet)
         m_lib.change(mix_side_library, m_lib, [m_state, m_info], **quiet)
     mix_btn.click(validate_mix, [mix_sides[0][4], mix_sides[1][4], mix_text], None).success(
-        mix_voice, [mix_sides[0][4], mix_sides[1][4], mix_blend, mix_text, mix_seed, temperature],
+        mix_voice, [model, mix_sides[0][4], mix_sides[1][4], mix_blend, mix_text, mix_seed, temperature],
         [mix_output, mix_state, mix_status],
     )
     save_mix_btn.click(save_from_mix, [mix_name, mix_state], [voice_pick, mix_save_status, mix_name], **quiet)
@@ -1094,4 +1002,4 @@ with gr.Blocks(title="Voice Clone Lab") as demo:
     dialogue_tab.select(library_dropdowns_keep, slot_libs, slot_libs, **quiet)
 
 if __name__ == "__main__":
-    demo.launch(theme=THEME, css=CSS, js=PAGE_JS)
+    demo.launch(theme=THEME, css=CSS, head=HEAD)

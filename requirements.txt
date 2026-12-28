@@ -3,6 +3,7 @@ torchaudio==2.9.1
 transformers==4.57.3
 accelerate==1.12.0
 qwen-tts==0.1.1
+zyphra-textnorm==0.4.3
 huggingface-hub>=0.34,<1.0
 librosa
 soundfile
