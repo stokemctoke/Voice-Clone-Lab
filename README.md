@@ -30,7 +30,7 @@ Stokes ZeroGPU Space for zero-shot voice cloning from one reference clip, and fo
 **Voice model:** the drop-down at the top sets the model for the Clone, Mix and Dialogue tabs. Design always uses
 Qwen VoiceDesign. Qwen copies the clip itself, using its transcript. ZONOS3-Mini works from a voice fingerprint, so tone
 carries over better than accent. It reads dates like 12/03/2024 the American way, so write "12 March 2024".
-Library voices work with both. **Models** lists everything the Space loads, and **Settings** has the temperature.
+Library voices work with every model. **Models** lists everything the Space loads, and **Settings** has the temperature.
 
 **Clone tab:** the reference is converted to mono, trimmed of leading and trailing silence, capped at 30 s and
 peak-normalised before Whisper transcribes it, so the transcript always matches the audio Qwen gets.
@@ -53,14 +53,50 @@ Design or Mix tab, then load any saved voice into Clone, Mix or a Dialogue speak
 Only the Space owner, signed in with Hugging Face on the Library tab, can use it. Everyone else works with their own
 uploads.
 
+## Run it yourself
+
+On a Linux machine with an NVIDIA GPU, your own or a rented one, the same app has three more voice models. They run in
+[audio.cpp](https://github.com/0xShug0/audio.cpp), a separate program that the setup script builds.
+
+| Model | Download | GPU memory | Mix | Licence |
+|---|---|---|---|---|
+| VoxCPM2 | 4.8 GB | about 8 GB | No | Apache-2.0 |
+| Ming 3.0 TTS 0.5B | 3.0 GB | not measured, allow 6 GB | Yes | MIT |
+| Drama 3, unofficial Q4 | 24.6 GB | about 27 GB, or less with part of it in ordinary memory | No | [Fish Audio Community](https://huggingface.co/fishaudio/drama-3/blob/main/LICENSE) |
+
+```bash
+bash setup_local.sh
+.venv/bin/python app.py
+```
+
+Then open http://127.0.0.1:7860. The setup needs the CUDA toolkit (`nvcc`), and Python 3.10 to 3.13.
+
+- **On a rented machine**, such as Vast.ai, choose an image that has the CUDA toolkit and connect with
+  `ssh -L 7860:127.0.0.1:7860 ...`, so that the page opens on your own computer and nobody else can reach it. The page
+  has no password, so don't open the port to the internet.
+- **Downloads:** a model is downloaded the first time it is used, with its progress at the top of the page. The Models
+  panel can also download or delete one. They go in Hugging Face's cache. Set `HF_HOME` to put that on another disk.
+- **GPU memory:** a model is loaded when it is first used. When the next one doesn't fit, the one used longest ago makes
+  way. Drama 3 keeps more of itself in ordinary memory on cards under 32 GB, which is slower.
+- **Directions:** Drama 3 acts on tags like `[sighs]`, and Ming on `[Laughter]`, `[Sigh]`, `[Breathing]`, `[Cough]` and
+  `[Uhm]`. In a dialogue they go after the speaker: `[Tam] [sighs] Fine.`
+- **Library:** saved in the `voices` folder, or in the dataset if you set `HF_TOKEN`.
+- **Drama 3's licence** allows commercial use while your yearly revenue is under US$500,000. It doesn't allow offering
+  it to others as a service, so it is never on the Space, and it needs the consent of anyone you clone.
+- **Another copy of audio.cpp:** set `AUDIOCPP_SERVER` to its `audiocpp_server`.
+
+## Notes
+
 Gradio is held at 6.17.3 because newer Gradio needs `huggingface-hub>=1.16`, while
 `qwen-tts` pins `transformers==4.57.3`, which needs `huggingface-hub<1.0`.
 
 > **Do not accept Hugging Face's "Update Gradio" prompt on this Space.** It changes `sdk_version`
 > above and breaks the app. If it happens again, set `sdk_version` back to `6.17.3`.
 
-**The code:** `app.py` is the page, `engines.py` the voice models and `theme.py` the look, which comes from
-[Fluxxen](https://huggingface.co/spaces/stokemctoke/fluxxen). To add a voice model, add a class to `engines.py`.
+**The code:** `app.py` is the page, `engines.py` the voice models, `audiocpp.py` the ones that run in audio.cpp,
+`downloads.py` the downloads and `theme.py` the look, which comes from
+[Fluxxen](https://huggingface.co/spaces/stokemctoke/fluxxen). To add a voice model, add a class to `engines.py` or
+`audiocpp.py`.
 ZONOS3-Mini runs Python code from its own repo, so it is pinned to one version there. To work on the page without
 models or a GPU, run `VOICE_LAB_DRY_RUN=1 python app.py`.
 

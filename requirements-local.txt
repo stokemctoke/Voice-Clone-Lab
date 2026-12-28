@@ -1,0 +1,4 @@
+# For running the app on your own or a rented machine. The Space adds these two itself.
+-r requirements.txt
+gradio==6.17.3
+spaces

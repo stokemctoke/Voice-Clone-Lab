@@ -2,6 +2,7 @@
 
 The voice models that clone are in engines.py, and the look of the page is in theme.py. Here,
 Whisper large-v3-turbo transcribes the reference and Qwen3-TTS 1.7B VoiceDesign invents new voices.
+The same app runs on your own or a rented machine, with more models: see "Run it yourself" in README.md.
 """
 
 import os
@@ -15,6 +16,8 @@ import json
 import random
 import re
 import shutil
+import signal
+import sys
 import tempfile
 import time
 import traceback
@@ -28,34 +31,22 @@ import numpy as np
 import soundfile as sf
 import torch
 
+import downloads
 from engines import (
-    DEFAULT_ENGINE, DESIGN_ID, DRY_RUN, ENGINES, WHISPER_ID, get_engine, models_html, needs_transcript,
+    DEFAULT_ENGINE, DESIGNER, DRY_RUN, ENGINES, MODELS, ON_SPACE, WHISPER, delete, get_engine, load_all, model_html,
+    needs_transcript, using,
 )
-from theme import CSS, HEAD, THEME
+from theme import CSS, HEAD, THEME, download_bar
 
 MAX_CHARS = 1200
 MIN_REF_S, MAX_REF_S = 3.0, 30.0
 MAX_SAMPLE_CHARS = 400
 
 # --------------------------------------------------------------------------------------
-# Models (loaded at module scope; ZeroGPU intercepts the move to CUDA)
+# Models (on the Space, loaded at module scope; ZeroGPU intercepts the move to CUDA)
 # --------------------------------------------------------------------------------------
-DESIGN = None
-ASR = None
-if not DRY_RUN:
-    from huggingface_hub import snapshot_download
-    from qwen_tts import Qwen3TTSModel
-    from transformers import pipeline
-
-    for engine in ENGINES.values():
-        engine.load()
-    DESIGN = Qwen3TTSModel.from_pretrained(
-        snapshot_download(DESIGN_ID),
-        device_map="cuda",
-        dtype=torch.bfloat16,
-        attn_implementation="sdpa",
-    )
-    ASR = pipeline("automatic-speech-recognition", model=WHISPER_ID, torch_dtype=torch.float16, device="cuda")
+if ON_SPACE and not DRY_RUN:
+    load_all()
 
 
 def to_int16(wav) -> np.ndarray:
@@ -104,8 +95,12 @@ def transcribe(ref_path):
     if DRY_RUN:
         return "This is a dry-run transcript of the reference clip."
     audio, _ = librosa.load(ref_path, sr=16000, mono=True)
-    result = ASR({"raw": audio, "sampling_rate": 16000}, generate_kwargs={"language": "english", "task": "transcribe"})
-    text = (result.get("text") or "").strip()
+    try:
+        with using(WHISPER) as whisper:
+            text = whisper.transcribe(audio)
+    except Exception as exc:
+        traceback.print_exc()
+        raise gr.Error(f"Whisper failed: {type(exc).__name__}: {exc}")
     if not text:
         raise gr.Error("Whisper heard no speech. Type the transcript yourself.")
     return text
@@ -145,8 +140,10 @@ def synthesise(model, text, ref_path, ref_text, seed, xvec_only, temperature):
             sr = engine.sample_rate
             wav = 0.2 * np.sin(2 * np.pi * 440 * np.linspace(0, 1.0, sr, endpoint=False))
         else:
-            prompt = engine.prompt(ref_path, (ref_text or "").strip(), xvec_only)
-            wav, sr = engine.speak(text.strip(), prompt, seed, float(temperature))
+            with using(engine):
+                t0 = time.time()
+                prompt = engine.prompt(ref_path, (ref_text or "").strip(), xvec_only)
+                wav, sr = engine.speak(text.strip(), prompt, seed, float(temperature))
     except Exception as exc:
         traceback.print_exc()
         raise gr.Error(f"Generation failed: {type(exc).__name__}: {exc}")
@@ -209,14 +206,9 @@ def design_voice(description, sample_text, seed, temperature):
             freq = 180 + (seed % 200)
             wav = 0.2 * np.sin(2 * np.pi * freq * np.linspace(0, 6.0, 6 * sr, endpoint=False))
         else:
-            wavs, sr = DESIGN.generate_voice_design(
-                text=sample_text.strip(),
-                instruct=description.strip(),
-                language="English",
-                temperature=float(temperature),
-                max_new_tokens=2048,
-            )
-            wav = wavs[0]
+            with using(DESIGNER):
+                t0 = time.time()
+                wav, sr = DESIGNER.design(sample_text.strip(), description.strip(), float(temperature))
     except Exception as exc:
         traceback.print_exc()
         raise gr.Error(f"Voice design failed: {type(exc).__name__}: {exc}")
@@ -240,7 +232,7 @@ def send_design_to_clone(design):
     return gr.update(value=design["path"]), clean, info, design["text"], gr.Tabs(selected="clone")
 
 
-from library import LIBRARY, LIBRARY_REPO, ON_SPACE, OWNER, is_owner, slugify  # noqa: E402
+from library import LIBRARY, LIBRARY_REPO, OWNER, is_owner, slugify  # noqa: E402
 
 
 def library_choices(selected=None):
@@ -333,18 +325,22 @@ def default_name(i):
     return f"Voice {i + 1}"
 
 
-def parse_script(script, names):
-    """Split a tagged script into line and pause segments. names = active speaker names, in slot order."""
+def parse_script(script, names, directions=False):
+    """Split a tagged script into line and pause segments. names = active speaker names, in slot order.
+
+    With `directions`, for models that act on tags like [sighs], other tags after the speaker's stay in the text."""
     lowered = [n.strip().lower() for n in names]
     segments, current = [], None
 
-    def resolve(tag):
+    def find(tag):
         if tag.isdigit():
             k = int(tag) - 1
-            if 0 <= k < len(names):
-                return k
-        elif tag.lower() in lowered:
-            return lowered.index(tag.lower())
+            return k if 0 <= k < len(names) else None
+        return lowered.index(tag.lower()) if tag.lower() in lowered else None
+
+    def resolve(tag):
+        if (k := find(tag)) is not None:
+            return k
         options = ", ".join(f"[{n}]" for n in names) + f" or [1] to [{len(names)}]"
         raise gr.Error(f"Unknown speaker [{tag}]. Use {options}.")
 
@@ -353,13 +349,17 @@ def parse_script(script, names):
         if not line:
             continue
         m = TAG_RE.match(line)
+        named = False
         while m:  # one or more leading tags, e.g. "[pause 1s] [Tam] Fine."
-            tag, line = m.group(1).strip(), m.group(2).strip()
+            tag, rest = m.group(1).strip(), m.group(2).strip()
             pm = PAUSE_RE.match(tag)
+            if directions and named and not pm and find(tag) is None:
+                break  # "[Tam] [sighs] Fine."
+            line = rest
             if pm:
                 segments.append({"type": "pause", "secs": min(10.0, float(pm.group(1)))})
             else:
-                current = resolve(tag)
+                current, named = resolve(tag), True
             m = TAG_RE.match(line)
         if not line:
             continue
@@ -393,26 +393,31 @@ def chunk_jobs(jobs, budget=150):
 def dialogue_gpu(jobs, model, temperature, xvec_only):
     """Generate each line with its own seed, reusing one prepared prompt per voice."""
     engine = get_engine(model)
-    out, prompts = [], {}
     try:
-        for j in jobs:
-            seed_everything(j["seed"])
-            if DRY_RUN:
-                sr = engine.sample_rate
-                n = int(sr * max(0.8, len(j["text"].split()) / 2.5))
-                wav = 0.2 * np.sin(2 * np.pi * (200 + 70 * j["slot"]) * np.arange(n) / sr)
-            else:
-                key = (j["ref_path"], j["ref_text"], bool(xvec_only))
-                if key not in prompts:
-                    prompts[key] = engine.prompt(j["ref_path"], j["ref_text"], xvec_only)
-                wav, sr = engine.speak(j["text"], prompts[key], j["seed"], float(temperature))
-            out.append((np.asarray(wav, dtype=np.float32).reshape(-1), int(sr)))
+        with using(engine):
+            return speak_lines(engine, jobs, temperature, xvec_only)
     except Exception as exc:
         traceback.print_exc()
         raise gr.Error(f"Dialogue generation failed: {type(exc).__name__}: {exc}")
     finally:
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+
+
+def speak_lines(engine, jobs, temperature, xvec_only):
+    out, prompts = [], {}
+    for j in jobs:
+        seed_everything(j["seed"])
+        if DRY_RUN:
+            sr = engine.sample_rate
+            n = int(sr * max(0.8, len(j["text"].split()) / 2.5))
+            wav = 0.2 * np.sin(2 * np.pi * (200 + 70 * j["slot"]) * np.arange(n) / sr)
+        else:
+            key = (j["ref_path"], j["ref_text"], bool(xvec_only))
+            if key not in prompts:
+                prompts[key] = engine.prompt(j["ref_path"], j["ref_text"], xvec_only)
+            wav, sr = engine.speak(j["text"], prompts[key], j["seed"], float(temperature))
+        out.append((np.asarray(wav, dtype=np.float32).reshape(-1), int(sr)))
     return out
 
 
@@ -484,7 +489,7 @@ def make_scene(model, script, gap, base_seed, fmt, temperature, xvec_only, n_vis
         raise gr.Error("Two speakers share a name. Give each one a different name.")
     if len(script or "") > MAX_DIALOGUE_CHARS:
         raise gr.Error(f"Script is {len(script)} characters. Keep it under {MAX_DIALOGUE_CHARS} per scene.")
-    segments = parse_script(script, names)
+    segments = parse_script(script, names, get_engine(model).reads_directions)
     lines = [s for s in segments if s["type"] == "line"]
     if len(lines) > MAX_DIALOGUE_LINES:
         raise gr.Error(f"Script has {len(lines)} lines. Keep it to {MAX_DIALOGUE_LINES} per scene.")
@@ -588,7 +593,10 @@ def mix_side_library(slug):
     return {"path": clean, "name": meta["name"]}, f"{info} **{meta['name']}** from the Library."
 
 
-def validate_mix(a, b, sample_text):
+def validate_mix(model, a, b, sample_text):
+    if not get_engine(model).can_mix:
+        able = ", ".join(e.name for e in ENGINES.values() if e.can_mix)
+        raise gr.Error(f"{get_engine(model).name} can't mix voices. Pick one of these at the top: {able}.")
     if not a or not b:
         raise gr.Error("Load both Voice A and Voice B first.")
     if not (sample_text or "").strip():
@@ -615,8 +623,10 @@ def mix_voice(model, a, b, blend, sample_text, seed, temperature):
             freq = 180 * (1 - w) + 300 * w
             wav = 0.2 * np.sin(2 * np.pi * freq * np.linspace(0, 5.0, 5 * sr, endpoint=False))
         else:
-            prompt = engine.mix_prompt(a["path"], b["path"], w)
-            wav, sr = engine.speak(sample_text.strip(), prompt, seed, float(temperature))
+            with using(engine):
+                t0 = time.time()
+                prompt = engine.mix_prompt(a["path"], b["path"], w)
+                wav, sr = engine.speak(sample_text.strip(), prompt, seed, float(temperature))
     except Exception as exc:
         traceback.print_exc()
         raise gr.Error(f"Mix failed: {type(exc).__name__}: {exc}")
@@ -655,7 +665,38 @@ def example_script(*names):
 def pick_model(model):
     """What changes on the page with the model: its description, usual temperature, and Qwen's own setting."""
     engine = get_engine(model)
-    return engine.summary, engine.temperature, gr.update(visible=engine.uses_transcript)
+    return (engine.summary, gr.update() if engine.temperature is None else engine.temperature,
+            gr.update(visible=engine.uses_transcript and engine.transcript_optional))
+
+
+def show_download():
+    """A thin bar with what is being downloaded or loaded, or nothing."""
+    task = downloads.current()
+    return download_bar(task.describe(), task.fraction) if task else ""
+
+
+def show_model(model, sure=False):
+    """A model's state, and the label of its one button. (Swapping two buttons leaves the hidden one unseen in Gradio.)"""
+    return model_html(model), ("Really delete?" if sure else "Delete") if downloads.is_here(model) else "Download"
+
+
+def show_models():
+    """The same for every model, for the Models panel."""
+    return [part for m in MODELS.values() for part in show_model(m)]
+
+
+def change_model(key, label):
+    """Do what the button says. The first click on Delete only asks, by changing the button."""
+    model = MODELS[key]
+    if label == "Download":
+        try:
+            downloads.fetch(model)
+        except Exception as exc:
+            traceback.print_exc()
+            raise gr.Error(f"Download failed: {exc}")
+    elif label == "Really delete?":
+        delete(model)
+    return show_model(model, sure=label == "Delete")
 
 
 EXAMPLES = [
@@ -677,6 +718,8 @@ with gr.Blocks(title="Voice Clone Lab") as demo:
                        for name, label in (("models", "Models"), ("settings", "Settings"))}
     with gr.Row(elem_id="page"):
         with gr.Column(scale=1, min_width=0, elem_id="main"):
+            if not ON_SPACE:
+                bar = gr.HTML("", elem_id="downloads", padding=False)
             with gr.Row(elem_id="model-bar"):
                 model = gr.Dropdown([(e.name, key) for key, e in ENGINES.items()], value=DEFAULT_ENGINE,
                                     label="Voice model", info="For Clone, Mix and Dialogue", scale=2, elem_id="model")
@@ -826,7 +869,8 @@ with gr.Blocks(title="Voice Clone Lab") as demo:
                     )
                     gr.Markdown(
                         "Start each line with a speaker tag: their name, like `[Voice 1]`, or their number, like `[1]`. "
-                        "A line with no tag carries on with the last speaker. `[pause 2s]` adds a gap.",
+                        "A line with no tag carries on with the last speaker. `[pause 2s]` adds a gap."
+                        + ("" if ON_SPACE else " With Drama 3 or Ming, directions can follow the speaker: `[Voice 1] [sighs] Fine.`"),
                         elem_classes="hint",
                     )
                     dlg_example = gr.Button("Insert an example script", size="sm", variant="secondary")
@@ -902,7 +946,11 @@ with gr.Blocks(title="Voice Clone Lab") as demo:
             close_button = gr.Button("Close panel", size="sm", elem_id="close-panel")
             with gr.Column(elem_id="models-panel", elem_classes="side-panel"):
                 gr.Markdown("## Models")
-                gr.HTML(models_html(), padding=False)
+                model_rows = {}
+                for key, m in MODELS.items():
+                    row = gr.HTML(model_html(m), padding=False)
+                    if not ON_SPACE:
+                        model_rows[key] = (row, gr.Button(show_model(m)[1], size="sm", elem_classes="model-button"))
             with gr.Column(elem_id="settings-panel", elem_classes="side-panel"):
                 gr.Markdown("## Settings")
                 temperature = gr.Slider(0.1, 1.2, value=get_engine(DEFAULT_ENGINE).temperature, step=0.05, label="Temperature",
@@ -923,6 +971,13 @@ with gr.Blocks(title="Voice Clone Lab") as demo:
         button.click(None, js=f"() => window.voiceLabPanel('{name}')")
     close_button.click(None, js="() => window.voiceLabPanel('')")
     model.change(pick_model, model, [model_note, temperature, xvec_only], show_progress="hidden")
+
+    if not ON_SPACE:
+        gr.Timer(1).tick(show_download, None, bar, queue=False, show_progress="hidden")
+        for key, view in model_rows.items():
+            view[1].click(lambda label, key=key: change_model(key, label), view[1], view, show_progress="hidden")
+        everything = [part for view in model_rows.values() for part in view]
+        openers["models"].click(show_models, None, everything, show_progress="hidden")
 
     generate.click(validate, [model, text, ref_state, ref_text, xvec_only], None).success(
         synthesise, [model, text, ref_state, ref_text, seed, xvec_only, temperature], [output, status, last_seed]
@@ -990,7 +1045,7 @@ with gr.Blocks(title="Voice Clone Lab") as demo:
                        None, ""),
             m_source, [m_audio, m_lib, m_state, m_info], **quiet)
         m_lib.change(mix_side_library, m_lib, [m_state, m_info], **quiet)
-    mix_btn.click(validate_mix, [mix_sides[0][4], mix_sides[1][4], mix_text], None).success(
+    mix_btn.click(validate_mix, [model, mix_sides[0][4], mix_sides[1][4], mix_text], None).success(
         mix_voice, [model, mix_sides[0][4], mix_sides[1][4], mix_blend, mix_text, mix_seed, temperature],
         [mix_output, mix_state, mix_status],
     )
@@ -1002,4 +1057,5 @@ with gr.Blocks(title="Voice Clone Lab") as demo:
     dialogue_tab.select(library_dropdowns_keep, slot_libs, slot_libs, **quiet)
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # leave properly, so that audio.cpp is stopped too
     demo.launch(theme=THEME, css=CSS, head=HEAD)

@@ -48,7 +48,7 @@ class VoiceLibrary:
         self.token = os.environ.get("HF_TOKEN")
         self.remote = bool(self.token)
         self.error = None
-        self.local_dir = Path(tempfile.gettempdir()) / "voice-library"
+        self.local_dir = Path(tempfile.gettempdir()) / "voice-library" if ON_SPACE else Path(__file__).parent / "voices"
         if self.remote:
             from huggingface_hub import HfApi
 
@@ -65,6 +65,8 @@ class VoiceLibrary:
     def where(self) -> str:
         if self.remote:
             return f"Saved to the dataset `{LIBRARY_REPO}`."
+        if not ON_SPACE:
+            return f"Saved in `{self.local_dir}`. Set `HF_TOKEN` to use the dataset `{LIBRARY_REPO}` instead."
         return "No `HF_TOKEN` secret, so voices are kept on this Space's disk and vanish on restart."
 
     def _check(self):

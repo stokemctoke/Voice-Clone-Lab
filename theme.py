@@ -1,5 +1,6 @@
 """Colours, fonts and page scripts. The palette and style come from Fluxxen (ui/theme.py there)."""
 
+from html import escape
 from urllib.parse import quote
 
 import gradio as gr
@@ -95,6 +96,18 @@ button.stop {{ border-color: {WARNING}; }}
 #close-panel::before {{ content: ""; width: 20px; height: 20px; background: currentColor;
   mask: url("{CLOSE_ICON}") center / contain no-repeat; }}
 #close-panel:hover {{ color: {ACCENT_2}; }}
+.model-button {{ width: auto; min-width: 130px !important; align-self: flex-start; margin: -10px 0 12px 12px; }}
+
+/* What is being downloaded or loaded. Not on the Space. */
+#downloads:not(:has(.download)) {{ display: none; }}
+#downloads .html-container {{ padding: 0; }}
+.download {{ padding: 8px 12px 10px; border-radius: 4px; background: {PANEL}; }}
+.download span {{ font-family: 'JetBrains Mono', monospace; font-size: .85rem; color: {TEXT}; overflow-wrap: anywhere; }}
+.download .track {{ height: 4px; margin-top: 6px; border-radius: 2px; background: {LINE}; overflow: hidden; }}
+.download .fill {{ height: 100%; background: {ACCENT_2}; }}
+.download .fill.unknown {{ width: 100%; opacity: .7; animation: wait 1.8s ease-in-out infinite; }}
+@keyframes wait {{ 50% {{ opacity: .25; }} }}
+@media (prefers-reduced-motion: reduce) {{ .download .fill {{ animation: none !important; }} }}
 .model {{ padding: 12px 0; border-top: 1px solid {LINE}; }}
 .model a.name {{ padding: 0; color: {TEXT}; text-decoration: none; }}
 .model a.name:hover {{ color: {ACCENT_2}; }}
@@ -156,3 +169,15 @@ HEAD = f"""
 })();
 </script>
 """
+
+
+def download_bar(text, fraction=None):
+    """A line of text over a thin bar, which pulses if nobody knows how long it takes."""
+    if fraction is None:
+        fill, value = '<div class="fill unknown"></div>', ""
+    else:
+        fill, value = f'<div class="fill" style="width: {fraction:.1%}"></div>', f' aria-valuenow="{fraction * 100:.0f}"'
+    return (
+        f'<div class="download"><span>{escape(text)}</span><div class="track" role="progressbar" '
+        f'aria-label="{escape(text)}" aria-valuemin="0" aria-valuemax="100"{value}>{fill}</div></div>'
+    )

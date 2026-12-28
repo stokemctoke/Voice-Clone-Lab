@@ -1,17 +1,24 @@
 """The voice models, behind one small interface, so that every tab can use whichever one is picked.
 
-To add a model: write a class like the two below and list it in ENGINES. app.py needs no changes.
+To add a model: write a class like the ones below, or in audiocpp.py, and list it in ENGINES. app.py needs no changes.
+
+On the Space every model is loaded at the start and stays. Anywhere else a model is downloaded and loaded when it is
+first used, and the ones used longest ago make way when the GPU runs out of room. `using` takes care of both.
 """
 
+import gc
 import os
+from contextlib import contextmanager
 from html import escape
+from threading import RLock
 
 import torch
 
-DRY_RUN = os.environ.get("VOICE_LAB_DRY_RUN") == "1"  # UI work without weights or GPU
+import downloads
 
-DESIGN_ID = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
-WHISPER_ID = "openai/whisper-large-v3-turbo"
+DRY_RUN = os.environ.get("VOICE_LAB_DRY_RUN") == "1"  # UI work without weights or GPU
+ON_SPACE = bool(os.environ.get("SPACE_ID"))
+DEVICE = os.environ.get("VOICE_LAB_DEVICE", "cuda")  # "cpu" works too, for testing. It is very slow.
 
 
 def blend_embeddings(ea, eb, w):
@@ -25,22 +32,45 @@ def blend_embeddings(ea, eb, w):
     return mixed.to(dtype=ea.dtype, device=ea.device)
 
 
-class Qwen:
+class TorchModel:
+    """What the models that run in this program have in common."""
+
+    revision = None
+    only_weights = False
+    transcript_optional = True
+    can_mix = True
+    reads_directions = False
+    model = None
+
+    @property
+    def loaded(self):
+        return self.model is not None
+
+    def unload(self):
+        self.model = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
+class Qwen(TorchModel):
     name = "Qwen3-TTS 1.7B"
     repo = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
+    weights = ("speech_tokenizer/model.safetensors", "model.safetensors")
     licence = "Apache-2.0"
     size_gb = 4.5
+    vram_gb = 8
     sample_rate = 24000
     temperature = 0.9
     uses_transcript = True
     summary = "Copies the clip itself, using its transcript, so accent and delivery carry over best."
 
-    def load(self):
+    def load(self, device="cuda", total_gb=0):
         from huggingface_hub import snapshot_download
         from qwen_tts import Qwen3TTSModel
 
         self.model = Qwen3TTSModel.from_pretrained(
-            snapshot_download(self.repo), device_map="cuda", dtype=torch.bfloat16, attn_implementation="sdpa",
+            snapshot_download(self.repo), device_map=device, dtype=torch.bfloat16, attn_implementation="sdpa",
         )
 
     def prompt(self, ref_path, ref_text, xvec_only):
@@ -66,13 +96,15 @@ class Qwen:
         return wavs[0], int(sr)
 
 
-class ZonosMini:
+class ZonosMini(TorchModel):
     name = "ZONOS3-Mini"
     repo = "Zyphra/ZONOS3-Mini-hf"
     # This repo brings its own Python code, so it stays on a version that has been read and tested.
     revision = "e39d30df560125d9c434acd5cb0e83e4c2d64e0d"
+    weights = ("model.safetensors",)
     licence = "Apache-2.0"
     size_gb = 2.4
+    vram_gb = 4
     sample_rate = 44100
     temperature = 0.75
     uses_transcript = False
@@ -80,7 +112,7 @@ class ZonosMini:
     language = "en_gb"  # only decides how numbers, dates and money are read out
     max_frames = 15 * 165  # 15 a second, so about as long as Qwen's limit
 
-    def load(self, device="cuda"):
+    def load(self, device="cuda", total_gb=0):
         from huggingface_hub import snapshot_download
         from transformers import AutoModel
 
@@ -107,14 +139,106 @@ class ZonosMini:
         return out.waveform.numpy(), int(out.sampling_rate)
 
 
+class Designer(TorchModel):
+    name = "Qwen3-TTS VoiceDesign"
+    repo = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+    weights = Qwen.weights
+    licence = "Apache-2.0"
+    size_gb = 4.5
+    vram_gb = 8
+    summary = "Invents the voices on the Design tab."
+
+    load = Qwen.load
+
+    def design(self, text, description, temperature):
+        wavs, sr = self.model.generate_voice_design(
+            text=text, instruct=description, language="English", temperature=temperature, max_new_tokens=2048,
+        )
+        return wavs[0], int(sr)
+
+
+class Whisper(TorchModel):
+    name = "Whisper large-v3-turbo"
+    repo = "openai/whisper-large-v3-turbo"
+    weights = ("model.safetensors",)
+    licence = "MIT"
+    size_gb = 1.6
+    vram_gb = 3
+    summary = "Writes the transcript of your clip."
+
+    def load(self, device="cuda", total_gb=0):
+        from transformers import pipeline
+
+        self.model = pipeline("automatic-speech-recognition", model=self.repo, device=device,
+                              torch_dtype=torch.float16 if device != "cpu" else torch.float32)
+
+    def transcribe(self, audio):
+        """`audio` is 16 kHz mono."""
+        result = self.model({"raw": audio, "sampling_rate": 16000},
+                            generate_kwargs={"language": "english", "task": "transcribe"})
+        return (result.get("text") or "").strip()
+
+
 ENGINES = {"qwen": Qwen(), "zonos3-mini": ZonosMini()}
 DEFAULT_ENGINE = "qwen"
+if not ON_SPACE:
+    from audiocpp import Drama3, Ming, VoxCPM2
 
-# The other models the Space loads: (name, repo, licence, GB, what it does)
-HELPERS = [
-    ("Qwen3-TTS VoiceDesign", DESIGN_ID, "Apache-2.0", 4.5, "Invents the voices on the Design tab."),
-    ("Whisper large-v3-turbo", WHISPER_ID, "MIT", 1.6, "Writes the transcript of your clip."),
-]
+    # Not for the Space: ZeroGPU can't run a separate program, and Drama 3's licence forbids hosting it for others.
+    ENGINES |= {"voxcpm2": VoxCPM2(), "ming3": Ming(), "drama3": Drama3()}
+
+DESIGNER, WHISPER = Designer(), Whisper()
+MODELS = {**ENGINES, "design": DESIGNER, "whisper": WHISPER}
+
+_gpu = RLock()  # one job at a time, so that nothing is unloaded while it is speaking
+_recent = []  # loaded models, the one used longest ago first
+
+
+def load_all():
+    """For the Space, where ZeroGPU wants everything loaded before the page opens."""
+    for model in MODELS.values():
+        model.load()
+
+
+@contextmanager
+def using(model):
+    """Have a model downloaded, loaded and to yourself. On the Space it always is, and ZeroGPU does the queueing."""
+    if ON_SPACE or DRY_RUN:
+        yield model
+        return
+    downloads.fetch(model)  # before waiting for the GPU, so that others can work during a long download
+    with _gpu:
+        if not model.loaded:
+            with downloads.working(f"Loading {model.name}"):
+                total = make_room(model)
+                model.load(DEVICE, total)
+        if model in _recent:
+            _recent.remove(model)
+        _recent.append(model)
+        yield model
+
+
+def make_room(model):
+    """Unload models until this one fits. Returns the size of the GPU in GiB, or 0 without one."""
+    if DEVICE == "cpu":
+        needed, free, total = model.vram_gb, lambda: 0, 0  # keep only one
+    elif not torch.cuda.is_available():
+        raise RuntimeError("PyTorch can't find an NVIDIA GPU. If there is one, its driver may be too old.")
+    else:
+        total = torch.cuda.mem_get_info()[1] / 2**30
+        needed = min(model.vram_gb, total * 0.9)  # the big one adapts to the card
+        free = lambda: torch.cuda.mem_get_info()[0] / 2**30
+    while _recent and free() < needed:
+        _recent.pop(0).unload()
+    return total
+
+
+def delete(model):
+    with _gpu:
+        if model in _recent:
+            _recent.remove(model)
+        model.unload()
+        downloads.remove(model)
 
 
 def get_engine(key):
@@ -124,14 +248,18 @@ def get_engine(key):
 
 
 def needs_transcript(key, xvec_only):
-    return get_engine(key).uses_transcript and not xvec_only
+    engine = get_engine(key)
+    return engine.uses_transcript and not (xvec_only and engine.transcript_optional)
 
 
-def models_html():
-    """The list in the Models panel."""
-    rows = [(e.name, e.repo, e.licence, e.size_gb, e.summary) for e in ENGINES.values()] + HELPERS
-    return "".join(
-        f'<div class="model"><a class="name" href="https://huggingface.co/{repo}" target="_blank">{escape(name)}</a>'
-        f'<div class="state">{size:.1f} GB · {escape(licence)} · Loaded</div><div class="state">{escape(what)}</div></div>'
-        for name, repo, licence, size, what in rows
+def model_html(model):
+    """One model in the Models panel."""
+    if ON_SPACE or model.loaded:
+        state = "Loaded"
+    else:
+        state = "Downloaded" if downloads.is_here(model) else "Not downloaded"
+    what = escape(model.summary).replace("`", "")
+    return (
+        f'<div class="model"><a class="name" href="https://huggingface.co/{model.repo}" target="_blank">{escape(model.name)}</a>'
+        f'<div class="state">{model.size_gb:.1f} GB · {escape(model.licence)} · {state}</div><div class="state">{what}</div></div>'
     )
