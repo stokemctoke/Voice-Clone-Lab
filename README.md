@@ -59,7 +59,9 @@ Downloads: a WAV, an MP3 (both levelled to -16 LUFS) and an SRT built from your 
 the estimated audio length and GPU time against the daily ZeroGPU allowance (about 40 min on PRO, 5 min free).
 Signed in, you can save a **book** (narrator, seed, model and settings, reused for every chapter; a book's model,
 temperature and seed override the Settings panel) and **Save progress**, which stores finished chunks in your
-Library dataset as it goes, so a chapter that runs out of GPU time can be **Resumed** another day. The text
+Library dataset as it goes, so a chapter that runs out of GPU time can be **Resumed** another day. **Stop** halts after the current batch. Each batch of chunks runs as its own request, because ZeroGPU checks a
+short-lived token from the browser every time it hands out a GPU: one long request kept the token it started with
+and failed partway through longer chapters ("Expired ZeroGPU proxy token"). The text
 handling lives in `narrate.py`.
 
 **Library tab:** everyone who signs in with Hugging Face gets their own Library of named voices (reference clip +

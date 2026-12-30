@@ -728,49 +728,72 @@ def narr_load_file(file):
     return (title or gr.update()), body
 
 
-def run_chapter(run):
-    """Generate every unfinished chunk, saving as it goes. Yields (status, audio, files, run)."""
+# A chapter is narrated one batch per request. ZeroGPU checks a short-lived token from the browser each time
+# it hands out a GPU, and a single long request keeps re-using the token it started with, so long chapters
+# failed halfway with "Expired ZeroGPU proxy token". Instead, each finished batch bumps narr_tick, and the
+# page sends the next batch as a new request with fresh headers.
+def finish_chapter(run):
     m, d = run["manifest"], Path(run["dir"])
-    pending = [c for c in m["chunks"] if not c["done"]]
-    jobs = [{"i": c["i"], "say": c["say"], "seed": m["seed"]} for c in pending]
-    total, t0 = len(m["chunks"]), time.time()
-    for batch in N.batches(jobs, m["check"]):
-        first = batch[0]["i"]
-        yield f"Narrating chunks {first} to {batch[-1]['i']} of {total}... ({N.progress_line(m)})", gr.update(), gr.update(), run
-        try:
-            results = narrate_gpu(batch, m["model"], m["temperature"], m["xvec_only"], run["ref_path"],
-                                  m.get("narrator_text", ""), m["check"])
-        except gr.Error as exc:
-            saved = " Progress is saved: press **Resume** to carry on later." if run["save"] else (
-                " Progress isn't saved, so this chapter would start again.")
-            reason = getattr(exc, "message", None) or str(exc)
-            yield (f"**Stopped at chunk {first} of {total}.** {reason}{saved}", gr.update(), gr.update(), run)
-            return
-        new_files = []
-        for job, (wav, sr, seed, score, heard) in zip(batch, results):
-            c = m["chunks"][job["i"] - 1]
-            sf.write(d / "chunks" / c["file"], N.level_chunk(wav), sr, subtype="PCM_16")
-            m["sr"] = sr
-            c.update(done=True, seed=seed, score=None if score is None else round(score, 3), heard=heard,
-                     flag=score is not None and score < N.CHECK_THRESHOLD)
-            new_files.append(c["file"])
-        if run["save"]:
-            try:
-                N.save_progress(m, d / "chunks", new_files)
-            except Exception as exc:
-                traceback.print_exc()
-                run["save"] = False
-                gr.Warning(f"Couldn't save progress ({type(exc).__name__}), so Resume won't be available for this run.")
     audio, files, dur = N.build_chapter(m, d / "chunks", d / "out")
     flagged = sum(c["flag"] for c in m["chunks"])
-    status = (f"**Done.** {dur / 60:.1f} min of audio, {total} chunks, seed {m['seed']}, in {(time.time() - t0) / 60:.1f} min."
+    took = (time.time() - run.get("started", time.time())) / 60
+    status = (f"**Done.** {dur / 60:.1f} min of audio, {len(m['chunks'])} chunks, seed {m['seed']}, in {took:.1f} min."
               + (f" **{flagged} chunk{'s' if flagged != 1 else ''} flagged** below: have a listen and redo any that are off."
                  if flagged else " Whisper heard every chunk as written." if m["check"] else ""))
-    yield status, audio, files, run
+    return status, audio, files
+
+
+def narr_step(run, tick, halt):
+    """Narrate the next batch of unfinished chunks, then ask the page for another round (or finish)."""
+    if not run:
+        return gr.update(), gr.update(), gr.update(), run, gr.update()
+    m, d = run["manifest"], Path(run["dir"])
+    total = len(m["chunks"])
+    pending = [c for c in m["chunks"] if not c["done"]]
+    saved = (" Progress is saved: press **Resume** to carry on." if run["save"]
+             else " Progress isn't saved, so this chapter would start again.")
+    if halt and pending:
+        yield f"**Stopped** with {N.progress_line(m)}.{saved}", gr.update(), gr.update(), run, gr.update()
+        return
+    if not pending:
+        status, audio, files = finish_chapter(run)
+        yield status, audio, files, run, gr.update()
+        return
+    batch = N.batches([{"i": c["i"], "say": c["say"], "seed": m["seed"]} for c in pending], m["check"])[0]
+    first = batch[0]["i"]
+    yield (f"Narrating chunks {first} to {batch[-1]['i']} of {total}... ({N.progress_line(m)})",
+           gr.update(), gr.update(), run, gr.update())
+    try:
+        results = narrate_gpu(batch, m["model"], m["temperature"], m["xvec_only"], run["ref_path"],
+                              m.get("narrator_text", ""), m["check"])
+    except gr.Error as exc:
+        reason = getattr(exc, "message", None) or str(exc)
+        yield f"**Stopped at chunk {first} of {total}.** {reason}{saved}", gr.update(), gr.update(), run, gr.update()
+        return
+    new_files = []
+    for job, (wav, sr, seed, score, heard) in zip(batch, results):
+        c = m["chunks"][job["i"] - 1]
+        sf.write(d / "chunks" / c["file"], N.level_chunk(wav), sr, subtype="PCM_16")
+        m["sr"] = sr
+        c.update(done=True, seed=seed, score=None if score is None else round(score, 3), heard=heard,
+                 flag=score is not None and score < N.CHECK_THRESHOLD)
+        new_files.append(c["file"])
+    if run["save"]:
+        try:
+            N.save_progress(m, d / "chunks", new_files)
+        except Exception as exc:
+            traceback.print_exc()
+            run["save"] = False
+            gr.Warning(f"Couldn't save progress ({type(exc).__name__}), so Resume won't be available for this run.")
+    if any(not c["done"] for c in m["chunks"]):
+        yield f"Narrated {N.progress_line(m)}. Carrying on...", gr.update(), gr.update(), run, (tick or 0) + 1
+        return
+    status, audio, files = finish_chapter(run)
+    yield status, audio, files, run, gr.update()
 
 
 def start_chapter(book_slug, title, body, ref_path, ref_text, model, temperature, xvec_only, seed, para_gap,
-                  check, pronunciations, save):
+                  check, pronunciations, save, tick):
     if book_slug:  # a book fixes the voice: model, temperature, speaker-embedding mode and seed
         meta, _ = N.load_book(book_slug)
         model, temperature, xvec_only, seed = meta["model"], meta["temperature"], meta["xvec_only"], meta["seed"]
@@ -790,15 +813,16 @@ def start_chapter(book_slug, title, body, ref_path, ref_text, model, temperature
     m = N.new_manifest(book_slug or UNSORTED, (title or "").strip(), chunks,
                        narr_settings(model, temperature, xvec_only, seed, para_gap, check, pronunciations, ref_text))
     d = N.work_dir()
-    run = {"manifest": m, "dir": str(d), "save": save, "ref_path": ref_path}
+    run = {"manifest": m, "dir": str(d), "save": save, "ref_path": ref_path, "started": time.time()}
     if save:
         base = f"{N.book_dir(m['book'])}/chapters/{m['chapter']}"
         LIBRARY.put({f"{base}/manifest.json": json.dumps(m, indent=2).encode(), f"{base}/narrator.wav": ref_path},
                     f"Start narrating: {m['title'] or m['chapter']}")
-    yield from run_chapter(run)
+    return (f"Starting: {len(chunks)} chunks, seed {seed}.", gr.update(value=None), gr.update(value=None), run,
+            (tick or 0) + 1, False)
 
 
-def resume_chapter(book_slug, chapter_slug):
+def resume_chapter(book_slug, chapter_slug, tick):
     if not chapter_slug:
         raise gr.Error("Pick a chapter with saved progress first.")
     d = N.work_dir()
@@ -806,9 +830,9 @@ def resume_chapter(book_slug, chapter_slug):
     narrator = LIBRARY.fetch(f"{N.book_dir(m['book'])}/chapters/{m['chapter']}/narrator.wav")
     if not narrator:
         raise gr.Error("This chapter's narrator clip is missing, so it can't be resumed.")
-    run = {"manifest": m, "dir": str(d), "save": True, "ref_path": narrator}
-    yield f"Resuming **{m['title'] or m['chapter']}**: {N.progress_line(m)}.", gr.update(), gr.update(), run
-    yield from run_chapter(run)
+    run = {"manifest": m, "dir": str(d), "save": True, "ref_path": narrator, "started": time.time()}
+    return (f"Resuming **{m['title'] or m['chapter']}**: {N.progress_line(m)}.", gr.update(value=None),
+            gr.update(value=None), run, (tick or 0) + 1, False)
 
 
 def redo_chunk(run, i):
@@ -1149,6 +1173,8 @@ with gr.Blocks(title="Voice Clone Lab") as demo:
                 with gr.Tab("Narrate", id="narrate") as narrate_tab:
                     narr_state = gr.State(None)  # the narrator's cleaned reference clip
                     narr_run = gr.State(None)    # the chapter being made: manifest, folder, save flag
+                    narr_tick = gr.State(0)      # bumped after each batch so the page sends the next one
+                    narr_halt = gr.State(False)  # set by Stop, checked before each batch
                     narr_signed_out = gr.Markdown(
                         "Narrating works without signing in. **Sign in on the Library tab** to save books (narrator, "
                         "seed and settings, reused for every chapter) and to **Resume** a chapter that runs out of GPU time.",
@@ -1192,7 +1218,10 @@ with gr.Blocks(title="Voice Clone Lab") as demo:
                     narr_body = gr.Textbox(label="Chapter text", lines=14, max_length=N.MAX_CHAPTER_CHARS,
                                            placeholder="Paste the chapter. Blank lines separate paragraphs; *** marks a scene break.")
                     narr_est = gr.Markdown(elem_classes="hint")
-                    narr_go = gr.Button("Narrate chapter", variant="primary", elem_id="narr-go", elem_classes="go")
+                    with gr.Row(equal_height=True):
+                        narr_go = gr.Button("Narrate chapter", variant="primary", elem_id="narr-go", elem_classes="go",
+                                            scale=5)
+                        narr_stop = gr.Button("Stop", variant="secondary", scale=1)
                     with gr.Row(equal_height=True, visible=False) as narr_resume_row:
                         narr_chapter = gr.Dropdown(choices=[], label="Chapters with saved progress", scale=4)
                         narr_resume = gr.Button("Resume", variant="secondary", scale=1)
@@ -1396,11 +1425,13 @@ with gr.Blocks(title="Voice Clone Lab") as demo:
     for comp in (narr_title, narr_body, narr_check):
         comp.change(narr_estimate, [narr_title, narr_body, narr_check], narr_est, **quiet)
     narr_upload.upload(narr_load_file, narr_upload, [narr_title, narr_body], **quiet)
+    narr_outputs = [narr_status, narr_out, narr_files, narr_run, narr_tick, narr_halt]
     narr_go.click(start_chapter,
                   [narr_book, narr_title, narr_body, narr_state, narr_text, model, temperature, xvec_only, narr_seed,
-                   narr_gap, narr_check, narr_pron, narr_save],
-                  [narr_status, narr_out, narr_files, narr_run])
-    narr_resume.click(resume_chapter, [narr_book, narr_chapter], [narr_status, narr_out, narr_files, narr_run])
+                   narr_gap, narr_check, narr_pron, narr_save, narr_tick], narr_outputs)
+    narr_resume.click(resume_chapter, [narr_book, narr_chapter, narr_tick], narr_outputs)
+    narr_tick.change(narr_step, [narr_run, narr_tick, narr_halt], [narr_status, narr_out, narr_files, narr_run, narr_tick])
+    narr_stop.click(lambda: (True, "Stopping after the current batch..."), None, [narr_halt, narr_status], **quiet)
 
 if __name__ == "__main__":
     demo.launch(theme=THEME, css=CSS, head=HEAD)
