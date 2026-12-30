@@ -748,7 +748,7 @@ with gr.Blocks(title="Voice Clone Lab") as demo:
                                               placeholder="Type or paste up to 1,200 characters.")
                             gr.Examples(examples=[[e] for e in EXAMPLES], inputs=[text], label="Try a line")
                             with gr.Row(equal_height=True):
-                                seed = gr.Number(value=42, precision=0, label="Seed", scale=3, elem_id="seed-box",
+                                seed = gr.Number(value=-1, precision=0, label="Seed", scale=3, elem_id="seed-box",
                                                  info="-1 = random")
                                 keep_seed = gr.Button("Keep last seed", size="sm", variant="secondary", scale=1)
                             generate = gr.Button("Generate", variant="primary", elem_id="generate", elem_classes="go")
