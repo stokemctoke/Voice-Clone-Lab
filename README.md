@@ -11,6 +11,9 @@ short_description: Voice cloning and design with Qwen3-TTS and ZONOS3-Mini
 startup_duration_timeout: 1h
 pinned: false
 hf_oauth: true
+hf_oauth_scopes:
+- contribute-repos
+hf_oauth_expiration_minutes: 10080
 models:
 - Qwen/Qwen3-TTS-12Hz-1.7B-Base
 - Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign
@@ -47,11 +50,19 @@ tags, `[Name]` or `[1]`, plus `[pause 2s]` for a gap. Lines are generated one at
 matched and joined; any single line can be redone. Download the full WAV, or a ZIP with the WAV, numbered line
 clips and an SRT subtitle file.
 
-**Library tab:** named voices (reference clip + transcript) saved to the dataset
-`stokemctoke/voice-clone-lab-library`, using the `HF_TOKEN` secret (needs write access). Save from the Clone,
-Design or Mix tab, then load any saved voice into Clone, Mix or a Dialogue speaker. The code lives in `library.py`.
-Only the Space owner, signed in with Hugging Face on the Library tab, can use it. Everyone else works with their own
-uploads.
+**Library tab:** everyone who signs in with Hugging Face gets their own Library of named voices (reference clip +
+transcript), kept in a private dataset in *their* account: `<username>/voice-clone-lab-library`. The Space asks
+only for the `contribute-repos` permission, so it can create and use that dataset and nothing else in their account.
+Save from the Clone, Design or Mix tab, then load any saved voice into Clone, Mix or a Dialogue speaker. The Space
+owner's Library uses the `HF_TOKEN` secret instead, because `contribute-repos` only reaches datasets the Space
+created itself. Sign-ins last 7 days. The code lives in `library.py`.
+
+**Voice packs:** no sign-in needed. The Clone tab's Voice pack box downloads the current reference and transcript as
+one `.voice.zip` (a `ref.wav` plus `meta.json`) and loads one back. Signed-in users can also download any Library voice
+as a pack, or import a pack into their Library.
+
+**Duplicating the Space:** works as is. Your copy's Library is `<your username>/voice-clone-lab-library`, using your
+`HF_TOKEN` secret if you add one, or your sign-in otherwise.
 
 Gradio is held at 6.17.3 because newer Gradio needs `huggingface-hub>=1.16`, while
 `qwen-tts` pins `transformers==4.57.3`, which needs `huggingface-hub<1.0`.

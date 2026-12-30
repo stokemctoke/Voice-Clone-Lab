@@ -240,7 +240,7 @@ def send_design_to_clone(design):
     return gr.update(value=design["path"]), clean, info, design["text"], gr.Tabs(selected="clone")
 
 
-from library import LIBRARY, LIBRARY_REPO, ON_SPACE, OWNER, is_owner, slugify  # noqa: E402
+from library import LIBRARY, ON_SPACE, make_pack, read_pack, signed_in, slugify  # noqa: E402
 
 
 def library_choices(selected=None):
@@ -252,18 +252,18 @@ def library_choices(selected=None):
 
 
 def show_library_controls():
-    """Reveal the Library controls to the owner. The real lock is in library.py; this only tidies the page."""
-    owner = is_owner()
-    sources = gr.Radio(choices=["Upload", "Library"] if owner else ["Upload"])
-    return ([gr.update(visible=not owner), gr.update(visible=owner)]
-            + [gr.update(visible=owner)] * 2 + [sources] * (MAX_SPEAKERS + 2))
+    """Reveal the Library controls to anyone signed in. The real lock is in library.py; this only tidies the page."""
+    mine = signed_in()
+    sources = gr.Radio(choices=["Upload", "Library"] if mine else ["Upload"])
+    return ([gr.update(visible=not mine), gr.update(visible=mine)]
+            + [gr.update(visible=mine)] * 2 + [sources] * (MAX_SPEAKERS + 2))
 
 
 def library_refresh(selected=None):
-    if not is_owner():
+    if not signed_in():
         return gr.Dropdown(choices=[], value=None), ""
     try:
-        return library_choices(selected), LIBRARY.where
+        return library_choices(selected), LIBRARY.where()
     except gr.Error as e:
         return gr.Dropdown(choices=[], value=None), f"**Library offline.** {e}"
     except Exception as e:
@@ -288,7 +288,7 @@ def save_from_clone(name, ref_path, ref_text):
     if not (ref_text or "").strip():
         raise gr.Error("The Clone tab's transcript is empty. Wait for Whisper or type it in first.")
     meta = LIBRARY.save(name, ref_path, ref_text, "clone")
-    return library_choices(meta["slug"]), f"Saved **{meta['name']}**. {LIBRARY.where}", ""
+    return library_choices(meta["slug"]), f"Saved **{meta['name']}**. {LIBRARY.where()}", ""
 
 
 def save_from_design(name, design, description):
@@ -315,6 +315,39 @@ def delete_voice(slug, confirmed):
         raise gr.Error("Tick the box to confirm the delete.")
     LIBRARY.delete(slug)
     return library_choices(), f"Deleted `{slug}`.", False
+
+
+# Voice packs: one voice as a small .voice.zip (clip + transcript). No sign-in needed.
+def pack_from_clone(name, ref_path, ref_text):
+    if not ref_path:
+        raise gr.Error("Load a reference in the Clone tab first.")
+    if not (ref_text or "").strip():
+        raise gr.Error("The transcript is empty. Wait for Whisper or type it in first.")
+    return gr.update(value=make_pack(ref_path, name, ref_text), visible=True)
+
+
+def pack_into_clone(file):
+    wav, meta = read_pack(file)
+    clean, info = prepare_reference(wav)
+    info = f"{info} Loaded **{meta['name']}** from a voice pack."
+    return gr.update(value=wav), clean, info, meta["transcript"], meta["name"]
+
+
+def pack_from_library(slug):
+    if not slug:
+        raise gr.Error("Pick a saved voice first.")
+    wav, meta = LIBRARY.get(slug)
+    path = make_pack(wav, meta["name"], meta["transcript"], meta.get("source", "clone"), meta.get("description", ""))
+    return gr.update(value=path, visible=True)
+
+
+def pack_into_library(file):
+    wav, meta = read_pack(file)
+    if not meta["transcript"]:
+        raise gr.Error("That voice pack has no transcript, so it can't go in the Library.")
+    clean, _ = prepare_reference(wav)
+    saved = LIBRARY.save(meta["name"], clean, meta["transcript"], meta["source"], meta["description"])
+    return library_choices(saved["slug"]), f"Imported **{saved['name']}**. {LIBRARY.where()}"
 
 
 # --------------------------------------------------------------------------------------
@@ -697,6 +730,18 @@ with gr.Blocks(title="Voice Clone Lab") as demo:
                                 placeholder="Filled in by Whisper after upload. Fix any misheard words: accuracy matters.",
                             )
                             retranscribe = gr.Button("Re-run Whisper", size="sm", variant="secondary")
+                            with gr.Accordion("Voice pack", open=False, elem_id="pack-box"):
+                                gr.Markdown(
+                                    "Keep a voice without signing in: download the reference and its transcript as "
+                                    "one small file, and load it back any time.",
+                                    elem_classes="hint",
+                                )
+                                pack_name = gr.Textbox(label="Pack name", placeholder="e.g. Narrator", max_lines=1)
+                                with gr.Row(equal_height=True):
+                                    pack_load = gr.UploadButton("Load voice pack", file_types=[".zip"],
+                                                                size="sm", variant="secondary")
+                                    pack_save = gr.Button("Download voice pack", size="sm", variant="secondary")
+                                pack_file = gr.File(label="Your voice pack", interactive=False, visible=False)
                         with gr.Column(scale=1):
                             gr.Markdown("Script", elem_classes="section-title")
                             text = gr.Textbox(label="What the cloned voice should say", lines=7, max_length=MAX_CHARS,
@@ -865,8 +910,11 @@ with gr.Blocks(title="Voice Clone Lab") as demo:
                 # ---------------- Library ----------------
                 with gr.Tab("Library", id="library"):
                     lib_locked = gr.Markdown(
-                        f"The Library is only for this Space's owner (`{OWNER}`). Clone, Design, Mix and Dialogue all work "
-                        "with your own clips.",
+                        "**Keep your own Library of voices.** Sign in with Hugging Face and your saved voices go in a "
+                        "private dataset in *your* account (`your-name/voice-clone-lab-library`), which only you can "
+                        "see. This Space can create and use that one dataset, and nothing else in your account.\n\n"
+                        "Rather not sign in? Clone, Design, Mix and Dialogue all work with your own clips, and the "
+                        "Clone tab's **Voice pack** lets you download a voice and load it back later.",
                         elem_classes="hint",
                     )
                     with gr.Column(visible=False) as lib_panel:
@@ -881,6 +929,9 @@ with gr.Blocks(title="Voice Clone Lab") as demo:
                                 lib_details = gr.Markdown(elem_classes="hint")
                                 load_btn = gr.Button("Load into Clone", variant="primary", elem_id="load-btn", elem_classes="go")
                                 with gr.Row(equal_height=True):
+                                    lib_pack_btn = gr.Button("Download as voice pack", size="sm", variant="secondary")
+                                lib_pack_file = gr.File(label="Voice pack", interactive=False, visible=False)
+                                with gr.Row(equal_height=True):
                                     del_confirm = gr.Checkbox(label="Yes, delete this voice", value=False, scale=2)
                                     del_btn = gr.Button("Delete", variant="stop", size="sm", scale=1)
                             with gr.Column(scale=2):
@@ -892,8 +943,11 @@ with gr.Blocks(title="Voice Clone Lab") as demo:
                                     "Designed voices can be saved straight from the Design tab.",
                                     elem_classes="hint",
                                 )
+                                gr.Markdown("Import a voice pack", elem_classes="section-title")
+                                lib_import = gr.UploadButton("Add a voice pack to the Library", file_types=[".zip"],
+                                                             size="sm", variant="secondary")
                     if ON_SPACE:
-                        gr.LoginButton("Owner sign-in", size="sm", variant="secondary")
+                        gr.LoginButton("Sign in with Hugging Face", size="sm", variant="secondary")
 
             gr.Markdown("A Space for voice experiments. Only clone voices you own or have permission to use.",
                         elem_classes="hint")
@@ -950,6 +1004,10 @@ with gr.Blocks(title="Voice Clone Lab") as demo:
                           [voice_pick, design_save_status, design_name], **quiet)
     load_btn.click(load_into_clone, voice_pick, [ref_audio, ref_state, ref_info, ref_text, tabs], **quiet)
     del_btn.click(delete_voice, [voice_pick, del_confirm], [voice_pick, lib_status, del_confirm], **quiet)
+    lib_pack_btn.click(pack_from_library, voice_pick, lib_pack_file, **quiet)
+    lib_import.upload(pack_into_library, lib_import, [voice_pick, lib_status], **quiet)
+    pack_save.click(pack_from_clone, [pack_name, ref_state, ref_text], pack_file, **quiet)
+    pack_load.upload(pack_into_clone, pack_load, [ref_audio, ref_state, ref_info, ref_text, pack_name], **quiet)
     to_clone.click(
         send_design_to_clone, design_state, [ref_audio, ref_state, ref_info, ref_text, tabs],
         show_progress="hidden",

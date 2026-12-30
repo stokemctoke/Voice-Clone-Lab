@@ -1,15 +1,27 @@
-"""Voice Clone Lab library: named voices kept in an HF dataset (or a local folder without a token).
+"""Voice Clone Lab library: everyone's saved voices live in their own private Hugging Face dataset.
 
-On a Space, only the owner, signed in with Hugging Face, can list, load, save or delete voices.
+Who gets which library:
+- Anyone signed in with Hugging Face gets `<their username>/voice-clone-lab-library`, a private dataset in
+  their own account, created and written with their own sign-in token. The Space only asks for the
+  `contribute-repos` permission, so it can create that dataset and use it, and nothing else in their account.
+- The Space owner uses the `HF_TOKEN` secret instead, if it is set. That keeps a library made before
+  sign-in libraries existed working, since `contribute-repos` only reaches datasets this Space created.
+- On your own computer: `HF_TOKEN` gives you your own dataset; with no token, voices go in a folder on disk.
+
+Voice packs (one voice as a small .zip: the reference clip plus meta.json) need no sign-in at all.
 """
 
 import datetime
+import io
 import json
 import os
 import re
 import shutil
 import tempfile
 import time
+import uuid
+import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 
 import gradio as gr
@@ -17,76 +29,134 @@ import librosa
 from gradio.context import LocalContext
 
 # --------------------------------------------------------------------------------------
-LIBRARY_REPO = "stokemctoke/voice-clone-lab-library"
+REPO_NAME = "voice-clone-lab-library"
 ON_SPACE = bool(os.environ.get("SPACE_ID"))
-OWNER = os.environ.get("SPACE_AUTHOR_NAME") or "stokemctoke"
+OWNER = (os.environ.get("SPACE_AUTHOR_NAME") or "").strip()
+OWNER_TOKEN = os.environ.get("HF_TOKEN")
+LOCAL_ROOT = Path(tempfile.gettempdir()) / "voice-library"
+
+PACK_SUFFIX = ".voice.zip"
+PACK_MAX_BYTES = 25 * 1024 * 1024
+PACK_MAX_TRANSCRIPT = 2000
 
 
-def is_owner() -> bool:
-    """True if the current request comes from the signed-in Space owner. Anything unclear counts as no."""
+@dataclass(frozen=True)
+class Account:
+    username: str
+    token: str | None  # None = keep voices in a local folder (local runs without HF_TOKEN)
+
+    @property
+    def repo(self) -> str:
+        return f"{self.username}/{REPO_NAME}"
+
+
+_LOCAL_USER: dict = {}
+
+
+def _local_account() -> Account:
+    """Running on your own computer: your HF_TOKEN's account, or a plain folder."""
+    if not OWNER_TOKEN:
+        return Account("local", None)
+    if "name" not in _LOCAL_USER:
+        from huggingface_hub import whoami
+
+        _LOCAL_USER["name"] = whoami(token=OWNER_TOKEN)["name"]
+    return Account(_LOCAL_USER["name"], OWNER_TOKEN)
+
+
+def current_account() -> Account | None:
+    """Who is asking, and which token to use for their library. None if nobody is signed in."""
     if not ON_SPACE:
-        return True  # running on your own computer
+        return _local_account()
     try:
         request = LocalContext.request.get(None)
         session = getattr(getattr(request, "request", None) or request, "session", None) or {}
         info = session["oauth_info"]
         if (info.get("expires_at") or 0) < time.time():
-            return False
-        return info["userinfo"]["preferred_username"].lower() == OWNER.lower()
+            return None
+        username = info["userinfo"]["preferred_username"]
     except Exception:
-        return False
+        return None
+    if OWNER and OWNER_TOKEN and username.lower() == OWNER.lower():
+        return Account(username, OWNER_TOKEN)
+    token = info.get("access_token")
+    return Account(username, token) if token else None
+
+
+def signed_in() -> bool:
+    return current_account() is not None
 
 
 def slugify(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", (name or "").lower()).strip("-")[:60]
 
 
+def _explain(exc: Exception, account: Account) -> str:
+    """Turn Hub errors into something a person can act on."""
+    code = getattr(getattr(exc, "response", None), "status_code", None)
+    if code in (401, 403):
+        return (f"Hugging Face refused access to `{account.repo}`. Sign out and back in on the Library tab. "
+                f"If you made a dataset with that name yourself, this Space can't open it (it can only use "
+                f"libraries it created), so rename or delete that one first.")
+    return f"{type(exc).__name__}: {exc}"
+
+
 class VoiceLibrary:
     """Each voice is a folder: voices/<slug>/ref.wav (cleaned reference) + meta.json."""
 
     def __init__(self):
-        self.token = os.environ.get("HF_TOKEN")
-        self.remote = bool(self.token)
-        self.error = None
-        self.local_dir = Path(tempfile.gettempdir()) / "voice-library"
-        if self.remote:
+        self._ready: set = set()  # repos already created or confirmed this run
+
+    # ---- plumbing -------------------------------------------------------------------
+    def _account(self) -> Account:
+        """Every read and write goes through here, so direct API calls are covered too."""
+        account = current_account()
+        if account is None:
+            raise gr.Error("Sign in with Hugging Face on the Library tab to use your own Library.")
+        if account.token and account.repo not in self._ready:
             from huggingface_hub import HfApi
 
-            self.api = HfApi(token=self.token)
             try:
-                self.api.create_repo(LIBRARY_REPO, repo_type="dataset", private=True, exist_ok=True)
+                HfApi(token=account.token).create_repo(account.repo, repo_type="dataset", private=True,
+                                                       exist_ok=True)
             except Exception as exc:
-                self.error = f"{type(exc).__name__}: {exc}"
-                print(f"[library] offline: {self.error}", flush=True)
-        else:
-            self.local_dir.mkdir(parents=True, exist_ok=True)
+                raise gr.Error(f"Library offline. {_explain(exc, account)}")
+            self._ready.add(account.repo)
+        return account
 
-    @property
+    @staticmethod
+    def _local_dir(account: Account) -> Path:
+        d = LOCAL_ROOT / account.username
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
     def where(self) -> str:
-        if self.remote:
-            return f"Saved to the dataset `{LIBRARY_REPO}`."
-        return "No `HF_TOKEN` secret, so voices are kept on this Space's disk and vanish on restart."
+        account = current_account()
+        if account is None:
+            return ""
+        if account.token:
+            return f"Saved to your private dataset `{account.repo}`."
+        return "No `HF_TOKEN`, so voices are kept in a folder on this computer and vanish when it is cleared."
 
-    def _check(self):
-        """Every read and write goes through here, so direct API calls are covered too."""
-        if not is_owner():
-            raise gr.Error("The Library is only for this Space's owner. Sign in on the Library tab.")
-        if self.error:
-            raise gr.Error(f"Library is offline ({self.error}). Check the HF_TOKEN secret has write access.")
-
+    # ---- voices ---------------------------------------------------------------------
     def list(self):
-        self._check()
+        account = self._account()
         metas = []
-        if self.remote:
-            from huggingface_hub import hf_hub_download
+        if account.token:
+            from huggingface_hub import HfApi, hf_hub_download
 
-            files = self.api.list_repo_files(LIBRARY_REPO, repo_type="dataset")
-            for f in files:
-                if f.startswith("voices/") and f.endswith("/meta.json"):
-                    p = hf_hub_download(LIBRARY_REPO, f, repo_type="dataset", token=self.token)
-                    metas.append(json.loads(Path(p).read_text()))
+            try:
+                files = HfApi(token=account.token).list_repo_files(account.repo, repo_type="dataset")
+                for f in files:
+                    if f.startswith("voices/") and f.endswith("/meta.json"):
+                        p = hf_hub_download(account.repo, f, repo_type="dataset", token=account.token)
+                        metas.append(json.loads(Path(p).read_text()))
+            except gr.Error:
+                raise
+            except Exception as exc:
+                raise gr.Error(f"Library offline. {_explain(exc, account)}")
         else:
-            for p in self.local_dir.glob("voices/*/meta.json"):
+            for p in self._local_dir(account).glob("voices/*/meta.json"):
                 metas.append(json.loads(p.read_text()))
         return sorted(metas, key=lambda m: m["name"].lower())
 
@@ -94,7 +164,7 @@ class VoiceLibrary:
         return any(m["slug"] == slug for m in self.list())
 
     def save(self, name, wav_path, transcript, source, description=""):
-        self._check()
+        account = self._account()
         slug = slugify(name)
         if not slug:
             raise gr.Error("Give the voice a name (letters or numbers).")
@@ -106,18 +176,18 @@ class VoiceLibrary:
             "description": (description or "").strip(), "duration": round(dur, 1),
             "created": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
         }
-        if self.remote:
-            from huggingface_hub import CommitOperationAdd
+        if account.token:
+            from huggingface_hub import CommitOperationAdd, HfApi
 
-            self.api.create_commit(
-                LIBRARY_REPO, repo_type="dataset", commit_message=f"Add voice: {meta['name']}",
+            HfApi(token=account.token).create_commit(
+                account.repo, repo_type="dataset", commit_message=f"Add voice: {meta['name']}",
                 operations=[
                     CommitOperationAdd(f"voices/{slug}/ref.wav", wav_path),
                     CommitOperationAdd(f"voices/{slug}/meta.json", json.dumps(meta, indent=2).encode()),
                 ],
             )
         else:
-            d = self.local_dir / "voices" / slug
+            d = self._local_dir(account) / "voices" / slug
             d.mkdir(parents=True, exist_ok=True)
             shutil.copy(wav_path, d / "ref.wav")
             (d / "meta.json").write_text(json.dumps(meta, indent=2))
@@ -125,23 +195,82 @@ class VoiceLibrary:
 
     def get(self, slug):
         """Returns (local wav path, meta)."""
-        self._check()
-        if self.remote:
+        account = self._account()
+        if account.token:
             from huggingface_hub import hf_hub_download
 
-            wav = hf_hub_download(LIBRARY_REPO, f"voices/{slug}/ref.wav", repo_type="dataset", token=self.token)
-            meta = hf_hub_download(LIBRARY_REPO, f"voices/{slug}/meta.json", repo_type="dataset", token=self.token)
+            wav = hf_hub_download(account.repo, f"voices/{slug}/ref.wav", repo_type="dataset", token=account.token)
+            meta = hf_hub_download(account.repo, f"voices/{slug}/meta.json", repo_type="dataset",
+                                   token=account.token)
             return wav, json.loads(Path(meta).read_text())
-        d = self.local_dir / "voices" / slug
+        d = self._local_dir(account) / "voices" / slug
         return str(d / "ref.wav"), json.loads((d / "meta.json").read_text())
 
     def delete(self, slug):
-        self._check()
-        if self.remote:
-            self.api.delete_folder(f"voices/{slug}", repo_id=LIBRARY_REPO, repo_type="dataset",
-                                   commit_message=f"Delete voice: {slug}")
+        account = self._account()
+        if account.token:
+            from huggingface_hub import HfApi
+
+            HfApi(token=account.token).delete_folder(f"voices/{slug}", repo_id=account.repo, repo_type="dataset",
+                                                     commit_message=f"Delete voice: {slug}")
         else:
-            shutil.rmtree(self.local_dir / "voices" / slug, ignore_errors=True)
+            shutil.rmtree(self._local_dir(account) / "voices" / slug, ignore_errors=True)
 
 
 LIBRARY = VoiceLibrary()
+
+
+# --------------------------------------------------------------------------------------
+# Voice packs: one voice in a small zip, no sign-in needed
+# --------------------------------------------------------------------------------------
+def make_pack(wav_path, name, transcript, source="clone", description="") -> str:
+    """Zip a reference clip and its transcript. Returns the path of the .voice.zip."""
+    name = (name or "").strip() or "My voice"
+    slug = slugify(name) or "voice"
+    meta = {
+        "name": name, "slug": slug, "source": source, "transcript": (transcript or "").strip(),
+        "description": (description or "").strip(), "duration": round(librosa.get_duration(path=wav_path), 1),
+        "created": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+        "format": "voice-clone-lab/1",
+    }
+    out_dir = Path(tempfile.gettempdir()) / f"pack-{uuid.uuid4().hex[:10]}"
+    out_dir.mkdir(parents=True)
+    out = out_dir / f"{slug}{PACK_SUFFIX}"
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        z.write(wav_path, "ref.wav")
+        z.writestr("meta.json", json.dumps(meta, indent=2))
+    return str(out)
+
+
+def read_pack(zip_path):
+    """Open a voice pack safely. Returns (wav path, meta). Only ref.wav and meta.json are read."""
+    if not zip_path:
+        raise gr.Error("Pick a voice pack file first.")
+    if os.path.getsize(zip_path) > PACK_MAX_BYTES:
+        raise gr.Error("That file is too big to be a voice pack.")
+    try:
+        with zipfile.ZipFile(zip_path) as z:
+            names = set(z.namelist())
+            if not {"ref.wav", "meta.json"} <= names:
+                raise gr.Error("That zip isn't a Voice Clone Lab voice pack (it needs ref.wav and meta.json).")
+            if sum(i.file_size for i in z.infolist() if i.filename in ("ref.wav", "meta.json")) > PACK_MAX_BYTES * 2:
+                raise gr.Error("That voice pack is too big.")
+            meta = json.loads(z.read("meta.json").decode("utf-8"))
+            wav_bytes = z.read("ref.wav")
+    except zipfile.BadZipFile:
+        raise gr.Error("That file isn't a valid zip.")
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise gr.Error("The voice pack's meta.json is damaged.")
+    if not isinstance(meta, dict):
+        raise gr.Error("The voice pack's meta.json is damaged.")
+    transcript = str(meta.get("transcript") or "").strip()[:PACK_MAX_TRANSCRIPT]
+    name = str(meta.get("name") or "Imported voice").strip()[:60]
+    try:
+        librosa.load(io.BytesIO(wav_bytes), sr=None, mono=True, duration=1.0)
+    except Exception:
+        raise gr.Error("The voice pack's audio couldn't be read.")
+    out = Path(tempfile.gettempdir()) / f"pack-{uuid.uuid4().hex[:10]}.wav"
+    out.write_bytes(wav_bytes)
+    clean = {"name": name, "transcript": transcript, "source": str(meta.get("source") or "pack")[:20],
+             "description": str(meta.get("description") or "")[:500]}
+    return str(out), clean
