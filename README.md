@@ -50,6 +50,18 @@ tags, `[Name]` or `[1]`, plus `[pause 2s]` for a gap. Lines are generated one at
 matched and joined; any single line can be redone. Download the full WAV, or a ZIP with the WAV, numbered line
 clips and an SRT subtitle file.
 
+**Narrate tab:** one narrator reads a whole chapter. The text is split into sentence-sized chunks (up to 260
+characters), every chunk is spoken with the same seed so the voice stays consistent, and the pauses follow the text:
+short between sentences, adjustable between paragraphs, longer for `***` scene breaks and after the title. Whisper
+listens back to each chunk; one that skips or garbles words is retried once with another seed, then flagged so you
+can Redo or Keep it. A pronunciations list (`Corbie Bay = Corby Bay`) changes what is said but not the subtitles.
+Downloads: a WAV, an MP3 (both levelled to -16 LUFS) and an SRT built from your own text. Before starting it shows
+the estimated audio length and GPU time against the daily ZeroGPU allowance (about 40 min on PRO, 5 min free).
+Signed in, you can save a **book** (narrator, seed, model and settings, reused for every chapter; a book's model,
+temperature and seed override the Settings panel) and **Save progress**, which stores finished chunks in your
+Library dataset as it goes, so a chapter that runs out of GPU time can be **Resumed** another day. The text
+handling lives in `narrate.py`.
+
 **Library tab:** everyone who signs in with Hugging Face gets their own Library of named voices (reference clip +
 transcript), kept in a private dataset in *their* account: `<username>/voice-clone-lab-library`. The Space asks
 only for the `contribute-repos` permission, so it can create and use that dataset and nothing else in their account.

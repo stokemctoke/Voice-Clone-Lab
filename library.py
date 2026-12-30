@@ -216,6 +216,63 @@ class VoiceLibrary:
         else:
             shutil.rmtree(self._local_dir(account) / "voices" / slug, ignore_errors=True)
 
+    # ---- any file (books and narration progress use these) --------------------------
+    def put(self, files: dict, message: str):
+        """Write several files in one commit. files = {path in the library: local path or bytes}."""
+        account = self._account()
+        if account.token:
+            from huggingface_hub import CommitOperationAdd, HfApi
+
+            HfApi(token=account.token).create_commit(
+                account.repo, repo_type="dataset", commit_message=message,
+                operations=[CommitOperationAdd(name, data) for name, data in files.items()],
+            )
+            return
+        root = self._local_dir(account)
+        for name, data in files.items():
+            dest = root / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(data, (bytes, bytearray)):
+                dest.write_bytes(data)
+            else:
+                shutil.copy(data, dest)
+
+    def fetch(self, name: str):
+        """Local path of one library file, or None if it isn't there."""
+        account = self._account()
+        if account.token:
+            from huggingface_hub import hf_hub_download
+            from huggingface_hub.utils import EntryNotFoundError
+
+            try:
+                return hf_hub_download(account.repo, name, repo_type="dataset", token=account.token)
+            except EntryNotFoundError:
+                return None
+        path = self._local_dir(account) / name
+        return str(path) if path.is_file() else None
+
+    def files(self, prefix: str):
+        """Paths of every library file under a folder."""
+        account = self._account()
+        if account.token:
+            from huggingface_hub import HfApi
+
+            return [f for f in HfApi(token=account.token).list_repo_files(account.repo, repo_type="dataset")
+                    if f.startswith(prefix)]
+        root = self._local_dir(account)
+        return [str(p.relative_to(root)) for p in (root / prefix).rglob("*") if p.is_file()] \
+            if (root / prefix).exists() else []
+
+    def remove(self, folder: str, message: str):
+        account = self._account()
+        if account.token:
+            from huggingface_hub import HfApi
+
+            HfApi(token=account.token).delete_folder(folder, repo_id=account.repo, repo_type="dataset",
+                                                     commit_message=message)
+        else:
+            shutil.rmtree(self._local_dir(account) / folder, ignore_errors=True)
+
 
 LIBRARY = VoiceLibrary()
 

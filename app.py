@@ -604,6 +604,244 @@ def set_speaker_count(n):
 
 
 # --------------------------------------------------------------------------------------
+# Narrate: one narrator, a chapter at a time, the same seed for every chunk
+# --------------------------------------------------------------------------------------
+import narrate as N  # noqa: E402
+
+UNSORTED = "_unsorted"  # where progress goes when no book is picked
+
+
+def whisper_text(wav, sr):
+    audio = librosa.resample(np.asarray(wav, dtype=np.float32), orig_sr=sr, target_sr=16000)
+    result = ASR({"raw": audio, "sampling_rate": 16000}, generate_kwargs={"language": "english", "task": "transcribe"})
+    return (result.get("text") or "").strip()
+
+
+def narrate_seconds(jobs, model, temperature, xvec_only, ref_path, ref_text, check):
+    return N.gpu_estimate_seconds(jobs, check)
+
+
+@spaces.GPU(duration=narrate_seconds)
+def narrate_gpu(jobs, model, temperature, xvec_only, ref_path, ref_text, check):
+    """Speak each chunk with its seed. With the check on, Whisper listens back; a chunk that doesn't match
+    gets one retry with another seed, and the better take is kept."""
+    engine = get_engine(model)
+    out, prompt = [], None
+    try:
+        for j in jobs:
+            best = None
+            for seed in ([j["seed"], j["seed"] + 7919] if check else [j["seed"]]):
+                seed_everything(seed)
+                if DRY_RUN:
+                    sr = engine.sample_rate
+                    n = int(sr * max(0.8, len(j["say"].split()) / 2.5))
+                    wav = 0.2 * np.sin(2 * np.pi * 220 * np.arange(n) / sr)
+                    heard = "something else entirely" if "FLAGME" in j["say"] else j["say"]
+                else:
+                    if prompt is None:
+                        prompt = engine.prompt(ref_path, ref_text, xvec_only)
+                    wav, sr = engine.speak(j["say"], prompt, seed, float(temperature))
+                    heard = whisper_text(wav, sr) if check else ""
+                score = N.heard_score(j["say"], heard) if check else None
+                take = (np.asarray(wav, dtype=np.float32).reshape(-1), int(sr), seed, score, heard)
+                if best is None or (score or 0) > (best[3] or 0):
+                    best = take
+                if not check or score >= N.CHECK_THRESHOLD:
+                    break
+            out.append(best)
+    except Exception as exc:
+        traceback.print_exc()
+        raise gr.Error(f"{type(exc).__name__}: {exc}")
+    finally:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    return out
+
+
+def show_narrate_controls():
+    mine = signed_in()
+    return (gr.update(visible=mine), gr.update(visible=mine, value=mine), gr.update(visible=mine),
+            gr.update(visible=not mine), gr.Radio(choices=["Upload", "Library"] if mine else ["Upload"]))
+
+
+def narr_books(selected=None):
+    try:
+        books = N.list_books() if signed_in() else []
+    except Exception:
+        books = []
+    choices = [(b["name"], b["slug"]) for b in books]
+    return gr.Dropdown(choices=choices, value=selected if selected in {c[1] for c in choices} else None)
+
+
+def narr_chapters(book_slug):
+    try:
+        choices = N.unfinished_chapters(book_slug or UNSORTED) if signed_in() else []
+    except Exception:
+        choices = []
+    return gr.Dropdown(choices=choices, value=choices[0][1] if choices else None)
+
+
+def narr_from_library(slug):
+    if not slug:
+        return gr.update(), gr.update(), gr.update()
+    wav, meta = LIBRARY.get(slug)
+    clean, info = prepare_reference(wav)
+    return clean, f"{info} **{meta['name']}** from the Library.", meta["transcript"]
+
+
+def narr_settings(model, temperature, xvec_only, seed, para_gap, check, pronunciations, ref_text):
+    return {"model": model, "temperature": float(temperature), "xvec_only": bool(xvec_only), "seed": int(seed),
+            "paragraph_gap": float(para_gap), "check": bool(check), "pronunciations": pronunciations or "",
+            "narrator_text": (ref_text or "").strip()}
+
+
+def save_narr_book(name, ref_path, ref_text, model, temperature, xvec_only, seed, para_gap, check, pronunciations):
+    if not ref_path:
+        raise gr.Error("Pick or upload the narrator's voice first.")
+    if needs_transcript(model, xvec_only) and not (ref_text or "").strip():
+        raise gr.Error("The narrator's transcript is empty. Wait for Whisper or type it in.")
+    seed = int(seed) if seed is not None and int(seed) >= 0 else int(np.random.randint(0, 2**31 - 1))
+    meta = N.save_book(name, ref_path, narr_settings(model, temperature, xvec_only, seed, para_gap, check,
+                                                     pronunciations, ref_text))
+    return narr_books(meta["slug"]), seed, f"Saved **{meta['name']}** with seed {seed}. Every chapter of it will use these settings.", ""
+
+
+def load_narr_book(slug):
+    if not slug:
+        return [gr.update()] * 7 + ["", narr_chapters(None)]
+    meta, wav = N.load_book(slug)
+    clean, info = prepare_reference(wav)
+    note = (f"**{meta['name']}** uses {get_engine(meta['model']).name}, temperature {meta['temperature']} and seed "
+            f"{meta['seed']} for every chapter, whatever the Settings panel says. Save the book again to change them.")
+    return (clean, f"{info} Narrator for **{meta['name']}**.", meta.get("narrator_text", ""), meta["seed"],
+            meta["paragraph_gap"], meta["check"], meta.get("pronunciations", ""), note, narr_chapters(slug))
+
+
+def narr_estimate(title, body, check):
+    return N.estimate(title, body, check, ON_SPACE)
+
+
+def narr_load_file(file):
+    if not file:
+        return gr.update(), gr.update()
+    title, body = N.read_text_file(file)
+    return (title or gr.update()), body
+
+
+def run_chapter(run):
+    """Generate every unfinished chunk, saving as it goes. Yields (status, audio, files, run)."""
+    m, d = run["manifest"], Path(run["dir"])
+    pending = [c for c in m["chunks"] if not c["done"]]
+    jobs = [{"i": c["i"], "say": c["say"], "seed": m["seed"]} for c in pending]
+    total, t0 = len(m["chunks"]), time.time()
+    for batch in N.batches(jobs, m["check"]):
+        first = batch[0]["i"]
+        yield f"Narrating chunks {first} to {batch[-1]['i']} of {total}... ({N.progress_line(m)})", gr.update(), gr.update(), run
+        try:
+            results = narrate_gpu(batch, m["model"], m["temperature"], m["xvec_only"], run["ref_path"],
+                                  m.get("narrator_text", ""), m["check"])
+        except gr.Error as exc:
+            saved = " Progress is saved: press **Resume** to carry on later." if run["save"] else (
+                " Progress isn't saved, so this chapter would start again.")
+            reason = getattr(exc, "message", None) or str(exc)
+            yield (f"**Stopped at chunk {first} of {total}.** {reason}{saved}", gr.update(), gr.update(), run)
+            return
+        new_files = []
+        for job, (wav, sr, seed, score, heard) in zip(batch, results):
+            c = m["chunks"][job["i"] - 1]
+            sf.write(d / "chunks" / c["file"], N.level_chunk(wav), sr, subtype="PCM_16")
+            m["sr"] = sr
+            c.update(done=True, seed=seed, score=None if score is None else round(score, 3), heard=heard,
+                     flag=score is not None and score < N.CHECK_THRESHOLD)
+            new_files.append(c["file"])
+        if run["save"]:
+            try:
+                N.save_progress(m, d / "chunks", new_files)
+            except Exception as exc:
+                traceback.print_exc()
+                run["save"] = False
+                gr.Warning(f"Couldn't save progress ({type(exc).__name__}), so Resume won't be available for this run.")
+    audio, files, dur = N.build_chapter(m, d / "chunks", d / "out")
+    flagged = sum(c["flag"] for c in m["chunks"])
+    status = (f"**Done.** {dur / 60:.1f} min of audio, {total} chunks, seed {m['seed']}, in {(time.time() - t0) / 60:.1f} min."
+              + (f" **{flagged} chunk{'s' if flagged != 1 else ''} flagged** below: have a listen and redo any that are off."
+                 if flagged else " Whisper heard every chunk as written." if m["check"] else ""))
+    yield status, audio, files, run
+
+
+def start_chapter(book_slug, title, body, ref_path, ref_text, model, temperature, xvec_only, seed, para_gap,
+                  check, pronunciations, save):
+    if book_slug:  # a book fixes the voice: model, temperature, speaker-embedding mode and seed
+        meta, _ = N.load_book(book_slug)
+        model, temperature, xvec_only, seed = meta["model"], meta["temperature"], meta["xvec_only"], meta["seed"]
+    if not ref_path:
+        raise gr.Error("Pick or upload the narrator's voice first.")
+    if needs_transcript(model, xvec_only) and not (ref_text or "").strip():
+        raise gr.Error("The narrator's transcript is empty. Wait for Whisper or type it in.")
+    if not (body or "").strip():
+        raise gr.Error("Paste or upload the chapter text first.")
+    if len(body) > N.MAX_CHAPTER_CHARS:
+        raise gr.Error(f"That's {len(body):,} characters. Split it into chapters of up to {N.MAX_CHAPTER_CHARS:,}.")
+    chunks = N.chapter_chunks(title, body, para_gap, pronunciations)
+    if not chunks:
+        raise gr.Error("There's nothing to read in that text.")
+    seed = int(seed) if seed is not None and int(seed) >= 0 else int(np.random.randint(0, 2**31 - 1))
+    save = bool(save) and signed_in()
+    m = N.new_manifest(book_slug or UNSORTED, (title or "").strip(), chunks,
+                       narr_settings(model, temperature, xvec_only, seed, para_gap, check, pronunciations, ref_text))
+    d = N.work_dir()
+    run = {"manifest": m, "dir": str(d), "save": save, "ref_path": ref_path}
+    if save:
+        base = f"{N.book_dir(m['book'])}/chapters/{m['chapter']}"
+        LIBRARY.put({f"{base}/manifest.json": json.dumps(m, indent=2).encode(), f"{base}/narrator.wav": ref_path},
+                    f"Start narrating: {m['title'] or m['chapter']}")
+    yield from run_chapter(run)
+
+
+def resume_chapter(book_slug, chapter_slug):
+    if not chapter_slug:
+        raise gr.Error("Pick a chapter with saved progress first.")
+    d = N.work_dir()
+    m = N.load_progress(book_slug or UNSORTED, chapter_slug, d / "chunks")
+    narrator = LIBRARY.fetch(f"{N.book_dir(m['book'])}/chapters/{m['chapter']}/narrator.wav")
+    if not narrator:
+        raise gr.Error("This chapter's narrator clip is missing, so it can't be resumed.")
+    run = {"manifest": m, "dir": str(d), "save": True, "ref_path": narrator}
+    yield f"Resuming **{m['title'] or m['chapter']}**: {N.progress_line(m)}.", gr.update(), gr.update(), run
+    yield from run_chapter(run)
+
+
+def redo_chunk(run, i):
+    """A fresh take of one chunk with a new seed, then rebuild the chapter."""
+    if not run:
+        raise gr.Error("Narrate a chapter first.")
+    m, d = run["manifest"], Path(run["dir"])
+    c = m["chunks"][i - 1]
+    seed = int(np.random.randint(0, 2**31 - 1))
+    (wav, sr, seed, score, heard), = narrate_gpu([{"i": i, "say": c["say"], "seed": seed}], m["model"],
+                                                 m["temperature"], m["xvec_only"], run["ref_path"],
+                                                 m.get("narrator_text", ""), m["check"])
+    sf.write(d / "chunks" / c["file"], N.level_chunk(wav), sr, subtype="PCM_16")
+    c.update(done=True, seed=seed, score=None if score is None else round(score, 3), heard=heard,
+             flag=score is not None and score < N.CHECK_THRESHOLD)
+    if run["save"]:
+        N.save_progress(m, d / "chunks", [c["file"]])
+    audio, files, dur = N.build_chapter(m, d / "chunks", d / "out")
+    verdict = "now passes Whisper's check" if not c["flag"] else "still doesn't match; try again or keep it"
+    return f"Chunk {i} redone with seed {seed}: {verdict}.", audio, files, run
+
+
+def keep_chunk(run, i):
+    if not run:
+        raise gr.Error("Narrate a chapter first.")
+    run["manifest"]["chunks"][i - 1]["flag"] = False
+    if run["save"]:
+        N.save_progress(run["manifest"], Path(run["dir"]) / "chunks", [])
+    return f"Chunk {i} kept as it is.", run
+
+
+
+# --------------------------------------------------------------------------------------
 # Mix: blend two speakers' voice fingerprints (speaker embeddings) into a new voice
 # --------------------------------------------------------------------------------------
 def mix_side_upload(path, side):
@@ -907,6 +1145,81 @@ with gr.Blocks(title="Voice Clone Lab") as demo:
                                     [scene_state, dlg_audio, dlg_file, dlg_status],
                                 )
 
+                # ---------------- Narrate ----------------
+                with gr.Tab("Narrate", id="narrate") as narrate_tab:
+                    narr_state = gr.State(None)  # the narrator's cleaned reference clip
+                    narr_run = gr.State(None)    # the chapter being made: manifest, folder, save flag
+                    narr_signed_out = gr.Markdown(
+                        "Narrating works without signing in. **Sign in on the Library tab** to save books (narrator, "
+                        "seed and settings, reused for every chapter) and to **Resume** a chapter that runs out of GPU time.",
+                        elem_classes="hint", visible=False,
+                    )
+                    with gr.Row(equal_height=True, visible=False) as narr_book_row:
+                        narr_book = gr.Dropdown(choices=[], label="Book", scale=3,
+                                                info="Loads its narrator, seed and settings")
+                        narr_book_name = gr.Textbox(label="Save these settings as a book", scale=3,
+                                                    placeholder="e.g. The Dead Set")
+                        narr_book_save = gr.Button("Save book", size="sm", variant="secondary", scale=1)
+                    narr_book_status = gr.Markdown(elem_classes="hint")
+                    with gr.Row(equal_height=False):
+                        with gr.Column(scale=1, elem_classes="speaker-slot"):
+                            gr.Markdown("Narrator", elem_classes="section-title")
+                            narr_source = gr.Radio(["Upload"], value="Upload", show_label=False, container=False)
+                            narr_audio = gr.Audio(label="10 to 20 s of clean speech", sources=["upload", "microphone"],
+                                                  type="filepath", elem_id="narr-audio")
+                            narr_lib = gr.Dropdown(choices=[], label="Voice from your Library", visible=False)
+                            narr_info = gr.Markdown(elem_classes="hint")
+                            narr_text = gr.Textbox(label="Exact transcript", lines=2, elem_id="narr-text",
+                                                   placeholder="Filled in automatically. Fix any misheard words.")
+                        with gr.Column(scale=1):
+                            gr.Markdown("Settings", elem_classes="section-title")
+                            narr_seed = gr.Number(value=-1, precision=0, label="Seed", elem_id="narr-seed",
+                                                  info="Used for every chunk. -1 picks one at random and shows it; a saved book keeps one fixed.")
+                            narr_gap = gr.Slider(0.3, 2.0, value=0.8, step=0.1, label="Pause between paragraphs (s)")
+                            narr_check = gr.Checkbox(value=True, label="Check every chunk with Whisper",
+                                                     info="Retries a chunk once if words are skipped or garbled, then flags it. Uses a little more GPU.")
+                            narr_save = gr.Checkbox(value=False, visible=False, label="Save progress so I can Resume",
+                                                    info="Saved to your Library as it goes.")
+                            with gr.Accordion("Pronunciations", open=False):
+                                narr_pron = gr.Textbox(show_label=False, lines=4,
+                                                       placeholder="One per line: written = how to say it\nCorbie Bay = Corby Bay")
+                    gr.Markdown("Chapter", elem_classes="section-title")
+                    with gr.Row(equal_height=True):
+                        narr_title = gr.Textbox(label="Chapter title", scale=4,
+                                                placeholder="e.g. Chapter 1: The Fog. Read out first; leave blank to skip.")
+                        narr_upload = gr.UploadButton("Load .txt / .md", file_types=[".txt", ".md"], size="sm",
+                                                      variant="secondary", scale=1)
+                    narr_body = gr.Textbox(label="Chapter text", lines=14, max_length=N.MAX_CHAPTER_CHARS,
+                                           placeholder="Paste the chapter. Blank lines separate paragraphs; *** marks a scene break.")
+                    narr_est = gr.Markdown(elem_classes="hint")
+                    narr_go = gr.Button("Narrate chapter", variant="primary", elem_id="narr-go", elem_classes="go")
+                    with gr.Row(equal_height=True, visible=False) as narr_resume_row:
+                        narr_chapter = gr.Dropdown(choices=[], label="Chapters with saved progress", scale=4)
+                        narr_resume = gr.Button("Resume", variant="secondary", scale=1)
+                    narr_status = gr.Markdown(elem_id="narr-status", elem_classes="status")
+                    narr_out = gr.Audio(label="Chapter", type="filepath", interactive=False)
+                    narr_files = gr.File(label="Downloads: WAV, MP3 and subtitles (SRT)", file_count="multiple",
+                                         interactive=False)
+
+                    @gr.render(inputs=narr_run)
+                    def render_flagged(run):
+                        chunks = ((run or {}).get("manifest") or {}).get("chunks", [])
+                        flagged = [c for c in chunks if c.get("flag")]
+                        if not flagged:
+                            return
+                        gr.Markdown("Flagged chunks", elem_classes="section-title")
+                        for c in flagged:
+                            with gr.Row(equal_height=True, elem_classes="line-row"):
+                                gr.Markdown(f"**{c['i']:03d}** · Whisper heard {c['score']:.0%} of it  \n{c['text']}  \n"
+                                            f"*Heard:* {c['heard'] or '(nothing)'}", elem_classes="line-text")
+                                gr.Audio(str(Path(run["dir"]) / "chunks" / c["file"]), show_label=False,
+                                         interactive=False, type="filepath", elem_classes="line-audio")
+                                redo = gr.Button("Redo", size="sm", variant="secondary", elem_classes="line-redo")
+                                keep = gr.Button("Keep", size="sm", variant="secondary", elem_classes="line-redo")
+                                redo.click(lambda r, i=c["i"]: redo_chunk(r, i), narr_run,
+                                           [narr_status, narr_out, narr_files, narr_run])
+                                keep.click(lambda r, i=c["i"]: keep_chunk(r, i), narr_run, [narr_status, narr_run])
+
                 # ---------------- Library ----------------
                 with gr.Tab("Library", id="library"):
                     lib_locked = gr.Markdown(
@@ -1058,6 +1371,36 @@ with gr.Blocks(title="Voice Clone Lab") as demo:
     demo.load(library_dropdowns_keep, mix_libs, mix_libs, **quiet)
     mix_tab.select(library_dropdowns_keep, mix_libs, mix_libs, **quiet)
     dialogue_tab.select(library_dropdowns_keep, slot_libs, slot_libs, **quiet)
+
+    # Narrate
+    demo.load(show_narrate_controls, None, [narr_book_row, narr_save, narr_resume_row, narr_signed_out, narr_source],
+              **quiet)
+    narrate_tab.select(narr_books, narr_book, narr_book, **quiet)
+    narrate_tab.select(library_dropdowns_keep, narr_lib, narr_lib, **quiet)
+    narrate_tab.select(narr_chapters, narr_book, narr_chapter, **quiet)
+    for trigger in (narr_audio.upload, narr_audio.stop_recording):
+        trigger(prepare_reference, narr_audio, [narr_state, narr_info]).success(transcribe, narr_state, narr_text)
+    narr_audio.clear(lambda: (None, "", ""), None, [narr_state, narr_info, narr_text])
+    narr_source.change(
+        lambda s: (gr.update(visible=s == "Upload"),
+                   slot_library_choices()[0] if s == "Library" else gr.update(visible=False)),
+        narr_source, [narr_audio, narr_lib], **quiet)
+    narr_lib.change(narr_from_library, narr_lib, [narr_state, narr_info, narr_text], **quiet)
+    narr_book.change(load_narr_book, narr_book,
+                     [narr_state, narr_info, narr_text, narr_seed, narr_gap, narr_check, narr_pron, narr_book_status,
+                      narr_chapter], **quiet)
+    narr_book_save.click(save_narr_book,
+                         [narr_book_name, narr_state, narr_text, model, temperature, xvec_only, narr_seed, narr_gap,
+                          narr_check, narr_pron],
+                         [narr_book, narr_seed, narr_book_status, narr_book_name], **quiet)
+    for comp in (narr_title, narr_body, narr_check):
+        comp.change(narr_estimate, [narr_title, narr_body, narr_check], narr_est, **quiet)
+    narr_upload.upload(narr_load_file, narr_upload, [narr_title, narr_body], **quiet)
+    narr_go.click(start_chapter,
+                  [narr_book, narr_title, narr_body, narr_state, narr_text, model, temperature, xvec_only, narr_seed,
+                   narr_gap, narr_check, narr_pron, narr_save],
+                  [narr_status, narr_out, narr_files, narr_run])
+    narr_resume.click(resume_chapter, [narr_book, narr_chapter], [narr_status, narr_out, narr_files, narr_run])
 
 if __name__ == "__main__":
     demo.launch(theme=THEME, css=CSS, head=HEAD)
