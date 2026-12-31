@@ -505,8 +505,8 @@ def build_scene_files(scene, fmt):
     return str(full_path), download, len(full) / sr
 
 
-def make_scene(model, script, gap, base_seed, fmt, temperature, xvec_only, n_visible, *slot_values):
-    """Generate every line of the script, then assemble the scene. Streams progress."""
+def make_scene(model, script, gap, base_seed, fmt, temperature, xvec_only, tick, n_visible, *slot_values):
+    """Check the script and voices and set up the scene; scene_step then generates it batch by batch."""
     n_visible = int(n_visible)
     names = [(v or "").strip() for v in slot_values[0:MAX_SPEAKERS]][:n_visible]
     refs = list(slot_values[MAX_SPEAKERS:2 * MAX_SPEAKERS])[:n_visible]
@@ -536,17 +536,43 @@ def make_scene(model, script, gap, base_seed, fmt, temperature, xvec_only, n_vis
 
     scene = {"dir": tempfile.mkdtemp(prefix="scene-"), "gap": float(gap), "sr": get_engine(model).sample_rate,
              "model": model, "segments": segments}
-    t0, done = time.time(), 0
-    for chunk in chunk_jobs(jobs):
-        yield f"Generating lines {done + 1} to {done + len(chunk)} of {len(jobs)}...", gr.update(), gr.update(), gr.update()
-        for (wav, sr), seg in zip(dialogue_gpu(chunk, model, temperature, xvec_only), lines[done:done + len(chunk)]):
+    job = {"scene": scene, "jobs": jobs, "done": 0, "temperature": temperature, "xvec_only": xvec_only,
+           "started": time.time()}
+    return f"Starting: {len(jobs)} lines.", gr.update(value=None), gr.update(value=None), None, job, (tick or 0) + 1
+
+
+# Like Narrate, a scene is generated one batch per request: each finished batch bumps dlg_tick and the page
+# sends the next batch with fresh ZeroGPU headers. One long request re-uses the token it started with, and
+# long scenes failed partway with "Expired ZeroGPU proxy token".
+def scene_step(job, tick, fmt):
+    """Generate the next batch of lines; finish the scene when none are left."""
+    if not job:
+        return gr.update(), gr.update(), gr.update(), gr.update(), job, gr.update()
+    scene, jobs, done = job["scene"], job["jobs"], job["done"]
+    lines = [s for s in scene["segments"] if s["type"] == "line"]
+    if done < len(jobs):
+        chunk = chunk_jobs(jobs[done:])[0]
+        yield (f"Generating lines {done + 1} to {done + len(chunk)} of {len(jobs)}...", gr.update(), gr.update(),
+               gr.update(), job, gr.update())
+        try:
+            results = dialogue_gpu(chunk, scene["model"], job["temperature"], job["xvec_only"])
+        except gr.Error as exc:
+            reason = getattr(exc, "message", None) or str(exc)
+            yield (f"**Stopped at line {done + 1} of {len(jobs)}.** {reason} Press Generate scene to try again.",
+                   gr.update(), gr.update(), gr.update(), None, gr.update())
+            return
+        for (wav, sr), seg in zip(results, lines[done:done + len(chunk)]):
             scene["sr"] = sr
             save_line(scene["dir"], seg, wav, sr)
-        done += len(chunk)
+        job["done"] = done = done + len(chunk)
+        if done < len(jobs):
+            yield (f"Generated {done} of {len(jobs)} lines. Carrying on...", gr.update(), gr.update(), gr.update(),
+                   job, (tick or 0) + 1)
+            return
     full_path, download, dur = build_scene_files(scene, fmt)
-    status = (f"{get_engine(model).name} · **{len(jobs)} lines**, {len({s['slot'] for s in lines})} voices · {dur:.1f} s of audio in "
-              f"{time.time() - t0:.0f} s. Not happy with a line? Redo just that one below.")
-    yield status, full_path, download, scene
+    status = (f"{get_engine(scene['model']).name} · **{len(jobs)} lines**, {len({s['slot'] for s in lines})} voices · "
+              f"{dur:.1f} s of audio in {time.time() - job['started']:.0f} s. Not happy with a line? Redo just that one below.")
+    yield status, full_path, download, scene, None, gr.update()
 
 
 def redo_line(scene, n, temperature, xvec_only, fmt):
@@ -1146,6 +1172,8 @@ with gr.Blocks(title="Voice Clone Lab") as demo:
                     dlg_audio = gr.Audio(label="Scene", type="filepath", interactive=False)
                     dlg_file = gr.File(label="Download", interactive=False)
                     scene_state = gr.State(None)
+                    dlg_job = gr.State(None)   # the scene being generated, until it is finished
+                    dlg_tick = gr.State(0)     # bumped after each batch so the page sends the next one
 
                     gr.Markdown("Lines", elem_classes="section-title")
 
@@ -1373,10 +1401,12 @@ with gr.Blocks(title="Voice Clone Lab") as demo:
     dlg_example.click(example_script, slot_names, dlg_script, queue=False)
     dlg_generate.click(
         make_scene,
-        [model, dlg_script, dlg_gap, dlg_seed, dlg_format, temperature, xvec_only, n_speakers,
+        [model, dlg_script, dlg_gap, dlg_seed, dlg_format, temperature, xvec_only, dlg_tick, n_speakers,
          *slot_names, *slot_states, *slot_texts],
-        [dlg_status, dlg_audio, dlg_file, scene_state],
+        [dlg_status, dlg_audio, dlg_file, scene_state, dlg_job, dlg_tick],
     )
+    dlg_tick.change(scene_step, [dlg_job, dlg_tick, dlg_format],
+                    [dlg_status, dlg_audio, dlg_file, scene_state, dlg_job, dlg_tick])
     dlg_format.change(rebuild_download, [scene_state, dlg_format], dlg_file, **quiet)
 
     # Mix

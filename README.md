@@ -47,7 +47,8 @@ don't. Save a take you like and it becomes a normal Library voice, with that tak
 
 **Dialogue tab:** two to four named speakers, each from an uploaded clip or a Library voice. Write the script with
 tags, `[Name]` or `[1]`, plus `[pause 2s]` for a gap. Lines are generated one at a time with their own seed, level
-matched and joined; any single line can be redone. Download the full WAV, or a ZIP with the WAV, numbered line
+matched and joined; any single line can be redone. Like Narrate, a long scene is generated one batch per request so it doesn't hit
+ZeroGPU's token expiry. Download the full WAV, or a ZIP with the WAV, numbered line
 clips and an SRT subtitle file.
 
 **Narrate tab:** one narrator reads a whole chapter. The text is split into sentence-sized chunks (up to 260
