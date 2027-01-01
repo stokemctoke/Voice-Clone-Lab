@@ -110,7 +110,9 @@ def transcribe(ref_path):
     if DRY_RUN:
         return "This is a dry-run transcript of the reference clip."
     audio, _ = librosa.load(ref_path, sr=16000, mono=True)
-    result = ASR({"raw": audio, "sampling_rate": 16000}, generate_kwargs={"language": "english", "task": "transcribe"})
+    # No language forced: Whisper detects it, so a French or Japanese clip gets a French or Japanese transcript.
+    # "transcribe" stops it translating into English.
+    result = ASR({"raw": audio, "sampling_rate": 16000}, generate_kwargs={"task": "transcribe"})
     text = (result.get("text") or "").strip()
     if not text:
         raise gr.Error("Whisper heard no speech. Type the transcript yourself.")

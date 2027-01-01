@@ -38,6 +38,7 @@ Library voices work with both. **Models** lists everything the Space loads, and 
 
 **Clone tab:** the reference is converted to mono, trimmed of leading and trailing silence, capped at 30 s and
 peak-normalised before Whisper transcribes it, so the transcript always matches the audio Qwen gets.
+Whisper detects the clip's language, so a reference in any language it knows gets a transcript in that language.
 
 **Design tab:** describe a voice, audition it on a sample line, then "Use this voice in Clone" sends the clip and
 its exact transcript to the Clone tab as the reference, so every line keeps that voice.
