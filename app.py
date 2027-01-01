@@ -648,7 +648,9 @@ UNSORTED = "_unsorted"  # where progress goes when no book is picked
 
 def whisper_text(wav, sr, language="English"):
     audio = librosa.resample(np.asarray(wav, dtype=np.float32), orig_sr=sr, target_sr=16000)
-    result = ASR({"raw": audio, "sampling_rate": 16000},
+    # Whisper takes 30 s at a time; a longer take (one that ran on, say) needs its timestamped long-form mode.
+    long = len(audio) > 30 * 16000
+    result = ASR({"raw": audio, "sampling_rate": 16000}, return_timestamps=long or None,
                  generate_kwargs={"language": language.lower(), "task": "transcribe"})
     return (result.get("text") or "").strip()
 
@@ -676,7 +678,8 @@ def narrate_gpu(jobs, model, temperature, xvec_only, ref_path, ref_text, check, 
                 else:
                     if prompt is None:
                         prompt = engine.prompt(ref_path, ref_text, xvec_only)
-                    wav, sr = engine.speak(j["say"], prompt, seed, float(temperature), language=language)
+                    wav, sr = engine.speak(j["say"], prompt, seed, float(temperature), language=language,
+                                           max_seconds=N.speech_cap(j["say"]))
                     heard = whisper_text(wav, sr, language) if check else ""
                 score = N.heard_score(j["say"], heard) if check else None
                 take = (np.asarray(wav, dtype=np.float32).reshape(-1), int(sr), seed, score, heard)

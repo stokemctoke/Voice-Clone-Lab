@@ -27,6 +27,8 @@ import soundfile as sf
 from library import LIBRARY, slugify
 
 CHUNK_CHARS = 260            # about 15 s of speech: long enough to flow, short enough not to drift
+DENSE_CHUNK_CHARS = 90       # Chinese, Japanese and Korean pack far more speech into a character: about 20 s
+DENSE_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff]")
 SENTENCE_GAP = 0.30          # seconds between chunks inside a paragraph
 SCENE_GAP = 2.0              # for *** and similar breaks
 TITLE_GAP = 1.5
@@ -111,8 +113,22 @@ def apply_pronunciations(text: str, rules) -> str:
     return text
 
 
+def is_dense(text: str) -> bool:
+    """Mostly Chinese, Japanese or Korean, where one character is a syllable or a whole word."""
+    letters = [c for c in text or "" if not c.isspace()]
+    return bool(letters) and sum(bool(DENSE_RE.match(c)) for c in letters) / len(letters) > 0.3
+
+
+def speech_cap(text: str) -> float:
+    """The most seconds a chunk may take before it counts as running on: well over twice the usual pace."""
+    expected = len([c for c in text if not c.isspace()]) / (5 if is_dense(text) else 14)
+    return min(160.0, 8 + 2.5 * expected)
+
+
 def chapter_chunks(title: str, body: str, paragraph_gap: float, pronunciations: str = "", limit: int = CHUNK_CHARS):
     """The chapter as chunks: {"text": what the subtitles show, "say": what is spoken, "pause": seconds after}."""
+    if limit == CHUNK_CHARS and is_dense(f"{title} {body}"):
+        limit = DENSE_CHUNK_CHARS
     rules = parse_pronunciations(pronunciations)
     chunks = []
 

@@ -63,10 +63,12 @@ class Qwen:
             x_vector_only_mode=True, icl_mode=False, ref_text=None,
         )
 
-    def speak(self, text, prompt, seed, temperature, language="English"):
-        """Returns (samples, sample rate). The caller has already seeded torch, which is what Qwen uses."""
+    def speak(self, text, prompt, seed, temperature, language="English", max_seconds=None):
+        """Returns (samples, sample rate). The caller has already seeded torch, which is what Qwen uses.
+        max_seconds stops a take that runs on past the text (12 tokens a second)."""
+        tokens = 2048 if not max_seconds else int(min(2048, max(96, max_seconds * 12)))
         wavs, sr = self.model.generate_voice_clone(
-            text=text, language=language, voice_clone_prompt=[prompt], temperature=temperature, max_new_tokens=2048,
+            text=text, language=language, voice_clone_prompt=[prompt], temperature=temperature, max_new_tokens=tokens,
         )
         return wavs[0], int(sr)
 
@@ -104,10 +106,11 @@ class ZonosMini:
     def mix_prompt(self, path_a, path_b, w):
         return blend_embeddings(self.prompt(path_a), self.prompt(path_b), w)
 
-    def speak(self, text, prompt, seed, temperature, language="English"):  # English only
+    def speak(self, text, prompt, seed, temperature, language="English", max_seconds=None):  # English only
+        frames = self.max_frames if not max_seconds else int(min(self.max_frames, max(120, max_seconds * 15)))
         out = self.model.generate(
             text, language=self.language, speaker_embedding=prompt, seed=seed, temperature=temperature,
-            max_new_frames=self.max_frames,
+            max_new_frames=frames,
         )
         return out.waveform.numpy(), int(out.sampling_rate)
 
