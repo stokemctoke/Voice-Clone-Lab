@@ -12,6 +12,7 @@ import spaces  # must be imported before torch
 
 import datetime
 import json
+from collections import Counter
 import random
 import re
 import shutil
@@ -935,24 +936,44 @@ def listen_seconds(path, language):
     return int(min(max(20 + 0.05 * dur, 30), 170))
 
 
+def spoken_language(audio, sr=16000):
+    """Whisper's own language detection on up to three 30 s windows spread through the clip, majority vote.
+    Chunked transcription doesn't report the language in this transformers version, so this asks directly."""
+    from transformers.models.whisper.tokenization_whisper import LANGUAGES
+    win = 30 * sr
+    starts = sorted({int(f * max(0, len(audio) - win)) for f in (0.0, 0.5, 1.0)})
+    windows = [audio[a:a + win] for a in starts]
+    loud = [w for w in windows if len(w) and float(np.sqrt(np.mean(w ** 2))) > 0.005] or windows[:1]
+    feats = ASR.feature_extractor(loud, sampling_rate=sr, return_tensors="pt").input_features
+    with torch.inference_mode():
+        ids = ASR.model.detect_language(feats.to("cuda", ASR.model.dtype))
+    codes = [t.strip("<|>") for t in ASR.tokenizer.convert_ids_to_tokens(ids.view(-1).tolist())]
+    names = [LANGUAGES[c] for c in codes if c in LANGUAGES]
+    return Counter(names).most_common(1)[0][0].title() if names else None
+
+
 @spaces.GPU(duration=listen_seconds)
 def tr_listen_gpu(path, language):
-    """Whisper's timestamped transcript of the whole upload, with the language it heard."""
+    """Whisper's timestamped transcript of the whole upload, and the language it's in."""
     if DRY_RUN:
         dur = sf.info(path).duration
-        return [{"timestamp": (i * 4.0, min(dur, (i + 1) * 4.0)), "text": f"This is line {i + 1} of the dry-run clip.",
-                 "language": "english"} for i in range(max(1, int(dur // 4)))]
+        return [{"timestamp": (i * 4.0, min(dur, (i + 1) * 4.0)), "text": f"This is line {i + 1} of the dry-run clip."}
+                for i in range(max(1, int(dur // 4)))], (language if language != T.AUTO else "English")
     audio, _ = librosa.load(path, sr=16000, mono=True)
-    kwargs = {"task": "transcribe"}
-    if language and language != T.AUTO:
-        kwargs["language"] = language.lower()
     try:
+        if not language or language == T.AUTO:
+            language = spoken_language(audio)
+            if not language:
+                raise gr.Error("Whisper couldn't tell which language this is. Set it under Spoken in.")
+        # Transcribe with the language fixed, so it can't drift into English partway through a long clip.
         out = ASR({"raw": audio, "sampling_rate": 16000}, chunk_length_s=30, batch_size=8, return_timestamps=True,
-                  return_language=True, generate_kwargs=kwargs)
+                  generate_kwargs={"task": "transcribe", "language": language.lower()})
+    except gr.Error:
+        raise
     except Exception as exc:
         traceback.print_exc()
         raise gr.Error(f"{type(exc).__name__}: {exc}")
-    return out.get("chunks") or []
+    return out.get("chunks") or [], language
 
 
 def translate_seconds(lines, source, target, context):
@@ -1017,7 +1038,7 @@ def tr_step(job, tick):
     if job["segments"] is None:
         yield "Transcribing...", gr.update(), gr.update(), job, gr.update()
         try:
-            chunks = tr_listen_gpu(job["source_path"], job["source"])
+            chunks, heard_language = tr_listen_gpu(job["source_path"], job["source"])
         except gr.Error as exc:
             yield f"**Stopped.** {getattr(exc, 'message', None) or exc}", gr.update(), gr.update(), job, gr.update()
             return
@@ -1026,8 +1047,18 @@ def tr_step(job, tick):
             yield "Whisper heard no speech in that audio.", gr.update(), gr.update(), job, gr.update()
             return
         job["segments"] = segs
-        job["detected"] = job["source"] if job["source"] != T.AUTO else T.detected_language(chunks)
-        yield (f"Heard **{len(segs)} lines** of {job['detected']}. Translating into {job['target']}...",
+        job["detected"] = heard_language
+        same = heard_language.lower() == job["target"].lower()
+        if same:
+            job["translations"] = [s["text"] for s in segs]
+            files = T.text_files(segs, job["translations"], heard_language, job["target"], Path(job["dir"]) / "text")
+            how = "Whisper heard" if job["source"] == T.AUTO else "You set"
+            yield (f"{how} **{heard_language}**, the same as the target, so nothing was translated. If that's wrong, "
+                   f"set **Spoken in** and run it again; otherwise pick another **Translate into**.",
+                   T.table_rows(segs, job["translations"]), files, job, gr.update())
+            return
+        how = "detected" if job["source"] == T.AUTO else "set"
+        yield (f"Heard **{len(segs)} lines** of {heard_language} ({how}). Translating into {job['target']}...",
                T.table_rows(segs, []), gr.update(), job, (tick or 0) + 1)
         return
     segs, done = job["segments"], len(job["translations"])
