@@ -44,7 +44,7 @@ QUOTA_NOTE = ("ZeroGPU gives about **40 min** of GPU a day on a PRO account and 
 ABBREVIATIONS = {"mr", "mrs", "ms", "dr", "st", "prof", "sr", "jr", "vs", "etc", "mt", "no", "fig", "vol",
                  "e.g", "i.e", "approx", "dept", "est", "capt", "col", "gen", "lt", "sgt", "rev"}
 SCENE_BREAK_RE = re.compile(r"^\s*(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:~\s*){3,}|#)\s*$")
-SENTENCE_RE = re.compile(r".+?(?:[.!?…]+[\"'”’)\]]*(?=\s|$)|$)", re.DOTALL)
+SENTENCE_RE = re.compile(r".+?(?:[.!?…]+[\"'”’)\]]*(?=\s|$)|[。！？]+[」』”’）)]*|$)", re.DOTALL)
 CLAUSE_SPLIT_RE = re.compile(r"(?<=[,;:–—])\s+")
 
 
@@ -89,7 +89,8 @@ def split_long(sentence: str, limit: int):
             cur = ""
     if cur:
         pieces.append(cur)
-    return pieces
+    # Languages without spaces (Chinese, Japanese) can leave one long piece: cut it by length.
+    return [p[i:i + limit] for p in pieces for i in range(0, len(p), limit)]
 
 
 def parse_pronunciations(text: str):
@@ -209,7 +210,7 @@ NUMBER_WORDS = {"0": "zero", "1": "one", "2": "two", "3": "three", "4": "four", 
 
 def words_of(text: str):
     text = text.lower().replace("’", "'")
-    tokens = re.findall(r"[a-z0-9']+", text)
+    tokens = re.findall(r"[^\W_]+(?:'[^\W_]+)*", text)  # letters and digits in any script
     return [NUMBER_WORDS.get(t, t).strip("'") for t in tokens if t.strip("'")]
 
 

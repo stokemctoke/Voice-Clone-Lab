@@ -29,6 +29,7 @@ Stokes ZeroGPU Space for zero-shot voice cloning from one reference clip, and fo
 - **ZONOS3-Mini** also clones the voice: smaller, quicker and 44.1 kHz (Apache-2.0).
 - **Qwen3-TTS 1.7B VoiceDesign** invents a voice from a written description (Apache-2.0).
 - **Whisper large-v3-turbo** fills in the reference transcript automatically (MIT).
+- **Qwen3-4B-Instruct-2507** translates text on the Translate tab (Apache-2.0).
 
 **Voice model:** the drop-down at the top sets the model for the Clone, Mix and Dialogue tabs. Design always uses
 Qwen VoiceDesign. Qwen copies the clip itself, using its transcript. ZONOS3-Mini works from a voice fingerprint, so tone
@@ -64,6 +65,18 @@ Library dataset as it goes, so a chapter that runs out of GPU time can be **Resu
 short-lived token from the browser every time it hands out a GPU: one long request kept the token it started with
 and failed partway through longer chapters ("Expired ZeroGPU proxy token"). The text
 handling lives in `narrate.py`.
+
+**Translate tab:** upload or record speech (one speaker, up to 30 min on the Space, 3 hours elsewhere) and pick
+the language to translate into. Whisper transcribes it with timestamps (it spots the language itself, or you set it),
+then Qwen3-4B-Instruct translates 25 lines per request, each batch given the 4 lines before it so the wording stays
+consistent. Whisper turbo isn't trained to translate, hence the separate model. The lines land in a table you can
+edit before anything is spoken. Text downloads: the original subtitles, translated subtitles on the original timing
+(for the original audio or video), and a side-by-side transcript. **Speak translation** then reads it with Narrate's
+machinery (same seed throughout, Whisper check, Redo/Keep, Stop, one batch per request) in the voice of the person in
+the upload, copied from 8 to 20 s of their clearest speech, or in a Library voice. Pauses follow the gaps in the
+original. Qwen3-TTS speaks 10 languages (English, Chinese, Japanese, Korean, German, French, Russian, Portuguese,
+Spanish, Italian), so those are the targets; ZONOS3-Mini is English only, so Translate always uses Qwen. Translated
+speech runs at its own pace, so its SRT follows the new audio, not the original. The logic lives in `translate.py`.
 
 **Library tab:** everyone who signs in with Hugging Face gets their own Library of named voices (reference clip +
 transcript), kept in a private dataset in *their* account: `<username>/voice-clone-lab-library`. The Space asks

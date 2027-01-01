@@ -12,6 +12,11 @@ DRY_RUN = os.environ.get("VOICE_LAB_DRY_RUN") == "1"  # UI work without weights 
 
 DESIGN_ID = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
 WHISPER_ID = "openai/whisper-large-v3-turbo"
+TRANSLATOR_ID = "Qwen/Qwen3-4B-Instruct-2507"
+
+# The languages Qwen3-TTS can speak (Translate tab targets).
+SPOKEN_LANGUAGES = ["English", "Chinese", "Japanese", "Korean", "German", "French", "Russian", "Portuguese",
+                    "Spanish", "Italian"]
 
 
 def blend_embeddings(ea, eb, w):
@@ -58,10 +63,10 @@ class Qwen:
             x_vector_only_mode=True, icl_mode=False, ref_text=None,
         )
 
-    def speak(self, text, prompt, seed, temperature):
+    def speak(self, text, prompt, seed, temperature, language="English"):
         """Returns (samples, sample rate). The caller has already seeded torch, which is what Qwen uses."""
         wavs, sr = self.model.generate_voice_clone(
-            text=text, language="English", voice_clone_prompt=[prompt], temperature=temperature, max_new_tokens=2048,
+            text=text, language=language, voice_clone_prompt=[prompt], temperature=temperature, max_new_tokens=2048,
         )
         return wavs[0], int(sr)
 
@@ -99,7 +104,7 @@ class ZonosMini:
     def mix_prompt(self, path_a, path_b, w):
         return blend_embeddings(self.prompt(path_a), self.prompt(path_b), w)
 
-    def speak(self, text, prompt, seed, temperature):
+    def speak(self, text, prompt, seed, temperature, language="English"):  # English only
         out = self.model.generate(
             text, language=self.language, speaker_embedding=prompt, seed=seed, temperature=temperature,
             max_new_frames=self.max_frames,
@@ -114,6 +119,7 @@ DEFAULT_ENGINE = "qwen"
 HELPERS = [
     ("Qwen3-TTS VoiceDesign", DESIGN_ID, "Apache-2.0", 4.5, "Invents the voices on the Design tab."),
     ("Whisper large-v3-turbo", WHISPER_ID, "MIT", 1.6, "Writes the transcript of your clip."),
+    ("Qwen3-4B-Instruct-2507", TRANSLATOR_ID, "Apache-2.0", 8.0, "Translates text on the Translate tab."),
 ]
 
 

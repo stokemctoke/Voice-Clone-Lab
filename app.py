@@ -29,7 +29,8 @@ import soundfile as sf
 import torch
 
 from engines import (
-    DEFAULT_ENGINE, DESIGN_ID, DRY_RUN, ENGINES, WHISPER_ID, get_engine, models_html, needs_transcript,
+    DEFAULT_ENGINE, DESIGN_ID, DRY_RUN, ENGINES, SPOKEN_LANGUAGES, TRANSLATOR_ID, WHISPER_ID, get_engine, models_html,
+    needs_transcript,
 )
 from theme import CSS, HEAD, THEME
 
@@ -42,6 +43,7 @@ MAX_SAMPLE_CHARS = 400
 # --------------------------------------------------------------------------------------
 DESIGN = None
 ASR = None
+TRANSLATOR = TRANSLATOR_TOK = None
 if not DRY_RUN:
     from huggingface_hub import snapshot_download
     from qwen_tts import Qwen3TTSModel
@@ -56,6 +58,10 @@ if not DRY_RUN:
         attn_implementation="sdpa",
     )
     ASR = pipeline("automatic-speech-recognition", model=WHISPER_ID, torch_dtype=torch.float16, device="cuda")
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    TRANSLATOR_TOK = AutoTokenizer.from_pretrained(TRANSLATOR_ID)
+    TRANSLATOR = AutoModelForCausalLM.from_pretrained(TRANSLATOR_ID, dtype=torch.bfloat16).eval().to("cuda")
 
 
 def to_int16(wav) -> np.ndarray:
@@ -637,18 +643,19 @@ import narrate as N  # noqa: E402
 UNSORTED = "_unsorted"  # where progress goes when no book is picked
 
 
-def whisper_text(wav, sr):
+def whisper_text(wav, sr, language="English"):
     audio = librosa.resample(np.asarray(wav, dtype=np.float32), orig_sr=sr, target_sr=16000)
-    result = ASR({"raw": audio, "sampling_rate": 16000}, generate_kwargs={"language": "english", "task": "transcribe"})
+    result = ASR({"raw": audio, "sampling_rate": 16000},
+                 generate_kwargs={"language": language.lower(), "task": "transcribe"})
     return (result.get("text") or "").strip()
 
 
-def narrate_seconds(jobs, model, temperature, xvec_only, ref_path, ref_text, check):
+def narrate_seconds(jobs, model, temperature, xvec_only, ref_path, ref_text, check, language="English"):
     return N.gpu_estimate_seconds(jobs, check)
 
 
 @spaces.GPU(duration=narrate_seconds)
-def narrate_gpu(jobs, model, temperature, xvec_only, ref_path, ref_text, check):
+def narrate_gpu(jobs, model, temperature, xvec_only, ref_path, ref_text, check, language="English"):
     """Speak each chunk with its seed. With the check on, Whisper listens back; a chunk that doesn't match
     gets one retry with another seed, and the better take is kept."""
     engine = get_engine(model)
@@ -666,8 +673,8 @@ def narrate_gpu(jobs, model, temperature, xvec_only, ref_path, ref_text, check):
                 else:
                     if prompt is None:
                         prompt = engine.prompt(ref_path, ref_text, xvec_only)
-                    wav, sr = engine.speak(j["say"], prompt, seed, float(temperature))
-                    heard = whisper_text(wav, sr) if check else ""
+                    wav, sr = engine.speak(j["say"], prompt, seed, float(temperature), language=language)
+                    heard = whisper_text(wav, sr, language) if check else ""
                 score = N.heard_score(j["say"], heard) if check else None
                 take = (np.asarray(wav, dtype=np.float32).reshape(-1), int(sr), seed, score, heard)
                 if best is None or (score or 0) > (best[3] or 0):
@@ -761,6 +768,7 @@ def narr_load_file(file):
 def finish_chapter(run):
     m, d = run["manifest"], Path(run["dir"])
     audio, files, dur = N.build_chapter(m, d / "chunks", d / "out")
+    files = files + run.get("extra_files", [])
     flagged = sum(c["flag"] for c in m["chunks"])
     took = (time.time() - run.get("started", time.time())) / 60
     status = (f"**Done.** {dur / 60:.1f} min of audio, {len(m['chunks'])} chunks, seed {m['seed']}, in {took:.1f} min."
@@ -777,7 +785,7 @@ def narr_step(run, tick, halt):
     total = len(m["chunks"])
     pending = [c for c in m["chunks"] if not c["done"]]
     saved = (" Progress is saved: press **Resume** to carry on." if run["save"]
-             else " Progress isn't saved, so this chapter would start again.")
+             else " Progress isn't saved, so starting again begins from the top.")
     if halt and pending:
         yield f"**Stopped** with {N.progress_line(m)}.{saved}", gr.update(), gr.update(), run, gr.update()
         return
@@ -791,7 +799,7 @@ def narr_step(run, tick, halt):
            gr.update(), gr.update(), run, gr.update())
     try:
         results = narrate_gpu(batch, m["model"], m["temperature"], m["xvec_only"], run["ref_path"],
-                              m.get("narrator_text", ""), m["check"])
+                              m.get("narrator_text", ""), m["check"], m.get("language", "English"))
     except gr.Error as exc:
         reason = getattr(exc, "message", None) or str(exc)
         yield f"**Stopped at chunk {first} of {total}.** {reason}{saved}", gr.update(), gr.update(), run, gr.update()
@@ -861,6 +869,25 @@ def resume_chapter(book_slug, chapter_slug, tick):
             gr.update(value=None), run, (tick or 0) + 1, False)
 
 
+def flagged_rows(run, run_state, status, out, files):
+    """Inside a gr.render: the chunks Whisper flagged, each with a player, Redo and Keep."""
+    chunks = ((run or {}).get("manifest") or {}).get("chunks", [])
+    flagged = [c for c in chunks if c.get("flag")]
+    if not flagged:
+        return
+    gr.Markdown("Flagged chunks", elem_classes="section-title")
+    for c in flagged:
+        with gr.Row(equal_height=True, elem_classes="line-row"):
+            gr.Markdown(f"**{c['i']:03d}** · Whisper heard {c['score']:.0%} of it  \n{c['text']}  \n"
+                        f"*Heard:* {c['heard'] or '(nothing)'}", elem_classes="line-text")
+            gr.Audio(str(Path(run["dir"]) / "chunks" / c["file"]), show_label=False, interactive=False,
+                     type="filepath", elem_classes="line-audio")
+            redo = gr.Button("Redo", size="sm", variant="secondary", elem_classes="line-redo")
+            keep = gr.Button("Keep", size="sm", variant="secondary", elem_classes="line-redo")
+            redo.click(lambda r, i=c["i"]: redo_chunk(r, i), run_state, [status, out, files, run_state])
+            keep.click(lambda r, i=c["i"]: keep_chunk(r, i), run_state, [status, run_state])
+
+
 def redo_chunk(run, i):
     """A fresh take of one chunk with a new seed, then rebuild the chapter."""
     if not run:
@@ -870,13 +897,14 @@ def redo_chunk(run, i):
     seed = int(np.random.randint(0, 2**31 - 1))
     (wav, sr, seed, score, heard), = narrate_gpu([{"i": i, "say": c["say"], "seed": seed}], m["model"],
                                                  m["temperature"], m["xvec_only"], run["ref_path"],
-                                                 m.get("narrator_text", ""), m["check"])
+                                                 m.get("narrator_text", ""), m["check"], m.get("language", "English"))
     sf.write(d / "chunks" / c["file"], N.level_chunk(wav), sr, subtype="PCM_16")
     c.update(done=True, seed=seed, score=None if score is None else round(score, 3), heard=heard,
              flag=score is not None and score < N.CHECK_THRESHOLD)
     if run["save"]:
         N.save_progress(m, d / "chunks", [c["file"]])
     audio, files, dur = N.build_chapter(m, d / "chunks", d / "out")
+    files = files + run.get("extra_files", [])
     verdict = "now passes Whisper's check" if not c["flag"] else "still doesn't match; try again or keep it"
     return f"Chunk {i} redone with seed {seed}: {verdict}.", audio, files, run
 
@@ -889,6 +917,170 @@ def keep_chunk(run, i):
         N.save_progress(run["manifest"], Path(run["dir"]) / "chunks", [])
     return f"Chunk {i} kept as it is.", run
 
+
+
+# --------------------------------------------------------------------------------------
+# Translate: speech in one language becomes subtitles and speech in another, in the same voice
+# --------------------------------------------------------------------------------------
+import translate as T  # noqa: E402
+
+
+def listen_seconds(path, language):
+    try:
+        dur = sf.info(path).duration
+    except Exception:
+        dur = 60
+    return int(min(max(20 + 0.05 * dur, 30), 170))
+
+
+@spaces.GPU(duration=listen_seconds)
+def tr_listen_gpu(path, language):
+    """Whisper's timestamped transcript of the whole upload, with the language it heard."""
+    if DRY_RUN:
+        dur = sf.info(path).duration
+        return [{"timestamp": (i * 4.0, min(dur, (i + 1) * 4.0)), "text": f"This is line {i + 1} of the dry-run clip.",
+                 "language": "english"} for i in range(max(1, int(dur // 4)))]
+    audio, _ = librosa.load(path, sr=16000, mono=True)
+    kwargs = {"task": "transcribe"}
+    if language and language != T.AUTO:
+        kwargs["language"] = language.lower()
+    try:
+        out = ASR({"raw": audio, "sampling_rate": 16000}, chunk_length_s=30, batch_size=8, return_timestamps=True,
+                  return_language=True, generate_kwargs=kwargs)
+    except Exception as exc:
+        traceback.print_exc()
+        raise gr.Error(f"{type(exc).__name__}: {exc}")
+    return out.get("chunks") or []
+
+
+def translate_seconds(lines, source, target, context):
+    return int(min(max(15 + sum(len(l) for l in lines) / 10, 30), 170))
+
+
+@spaces.GPU(duration=translate_seconds)
+def tr_translate_gpu(lines, source, target, context):
+    """Translate a batch of lines with the ones before as context. Lines the reply misses get a second go alone."""
+    if DRY_RUN:
+        return [f"[{target}] {line}" for line in lines]
+    if source.lower() == target.lower():
+        return list(lines)
+
+    def run(batch):
+        ids = TRANSLATOR_TOK.apply_chat_template(T.translation_messages(batch, source, target, context),
+                                                 add_generation_prompt=True, return_tensors="pt").to("cuda")
+        budget = min(4096, 64 + 3 * len(TRANSLATOR_TOK(" ".join(batch))["input_ids"]))
+        with torch.inference_mode():
+            out = TRANSLATOR.generate(ids, attention_mask=torch.ones_like(ids), max_new_tokens=budget,
+                                      do_sample=False, repetition_penalty=1.05)
+        return T.parse_numbered(TRANSLATOR_TOK.decode(out[0][ids.shape[1]:], skip_special_tokens=True), len(batch))
+
+    try:
+        result = run(lines)
+        for i, r in enumerate(result):
+            if r is None:
+                result[i] = run([lines[i]])[0] or lines[i]
+    except Exception as exc:
+        traceback.print_exc()
+        raise gr.Error(f"{type(exc).__name__}: {exc}")
+    return result
+
+
+def show_translate_controls():
+    return gr.Radio(choices=["Speaker in the upload", "Library"] if signed_in() else ["Speaker in the upload"])
+
+
+def tr_start(path, source, target, tick):
+    if not path:
+        raise gr.Error("Upload or record the audio to translate first.")
+    wav, sr = librosa.load(path, sr=None, mono=True)
+    dur = len(wav) / sr
+    limit = T.MAX_SOURCE_MIN[ON_SPACE]
+    if dur > limit * 60:
+        raise gr.Error(f"That's {dur / 60:.0f} min. Keep it under {limit} min per run"
+                       f"{' on the Space' if ON_SPACE else ''}, or split it.")
+    if dur < 1:
+        raise gr.Error("That clip is too short to translate.")
+    d = N.work_dir()
+    src = d / "source.wav"
+    sf.write(src, wav, sr, subtype="PCM_16")
+    job = {"dir": str(d), "source_path": str(src), "duration": dur, "source": source, "target": target,
+           "segments": None, "translations": [], "detected": None}
+    return f"Listening to {dur / 60:.1f} min of audio...", [], gr.update(value=None), job, (tick or 0) + 1
+
+
+def tr_step(job, tick):
+    """One request at a time: first Whisper's transcript, then a batch of translated lines per request."""
+    if not job:
+        return gr.update(), gr.update(), gr.update(), job, gr.update()
+    if job["segments"] is None:
+        yield "Transcribing...", gr.update(), gr.update(), job, gr.update()
+        try:
+            chunks = tr_listen_gpu(job["source_path"], job["source"])
+        except gr.Error as exc:
+            yield f"**Stopped.** {getattr(exc, 'message', None) or exc}", gr.update(), gr.update(), job, gr.update()
+            return
+        segs = T.segments_from_whisper(chunks, job["duration"])
+        if not segs:
+            yield "Whisper heard no speech in that audio.", gr.update(), gr.update(), job, gr.update()
+            return
+        job["segments"] = segs
+        job["detected"] = job["source"] if job["source"] != T.AUTO else T.detected_language(chunks)
+        yield (f"Heard **{len(segs)} lines** of {job['detected']}. Translating into {job['target']}...",
+               T.table_rows(segs, []), gr.update(), job, (tick or 0) + 1)
+        return
+    segs, done = job["segments"], len(job["translations"])
+    batch = [s["text"] for s in segs[done:done + T.LINES_PER_BATCH]]
+    context = [s["text"] for s in segs[max(0, done - T.CONTEXT_LINES):done]]
+    yield f"Translating lines {done + 1} to {done + len(batch)} of {len(segs)}...", gr.update(), gr.update(), job, gr.update()
+    try:
+        job["translations"] += tr_translate_gpu(batch, job["detected"], job["target"], context)
+    except gr.Error as exc:
+        yield (f"**Stopped at line {done + 1}.** {getattr(exc, 'message', None) or exc} Press Transcribe and "
+               f"translate to start again.", gr.update(), gr.update(), job, gr.update())
+        return
+    rows = T.table_rows(segs, job["translations"])
+    if len(job["translations"]) < len(segs):
+        yield f"Translated {len(job['translations'])} of {len(segs)} lines...", rows, gr.update(), job, (tick or 0) + 1
+        return
+    files = T.text_files(segs, job["translations"], job["detected"], job["target"], Path(job["dir"]) / "text")
+    yield (f"**Translated {len(segs)} lines** from {job['detected']} into {job['target']}. Check the Translation "
+           f"column and edit anything that's off, then press **Speak translation**. "
+           f"{T.estimate(job['duration'], ON_SPACE)}", rows, files, job, gr.update())
+
+
+def tr_speak_start(job, rows, voice, lib_slug, temperature, seed, check, tick):
+    if not job or not job.get("segments") or len(job["translations"]) < len(job["segments"]):
+        raise gr.Error("Transcribe and translate something first.")
+    segs = job["segments"]
+    translations = T.translations_from_table(rows, len(segs))
+    if not any(translations):
+        raise gr.Error("The Translation column is empty.")
+    d = Path(job["dir"])
+    if voice == "Library":
+        if not lib_slug:
+            raise gr.Error("Pick a voice from your Library.")
+        wav, meta = LIBRARY.get(lib_slug)
+        ref_path, _ = prepare_reference(wav)
+        ref_text, note = meta["transcript"], f"Voice: **{meta['name']}** from your Library."
+    else:
+        ref = T.pick_reference(segs)
+        if ref is None:
+            raise gr.Error("There's no speech in the upload to copy the voice from.")
+        start, end, ref_text = ref
+        raw = T.cut(job["source_path"], start, end, d / f"ref-{uuid.uuid4().hex[:6]}.wav")
+        ref_path, _ = prepare_reference(raw)  # refuses under 3 s of speech
+        note = f"Voice copied from {T.clock(start)} to {T.clock(end)} of the upload."
+    chunks = T.speech_chunks(segs, translations)
+    seed = int(seed) if seed is not None and int(seed) >= 0 else int(np.random.randint(0, 2**31 - 1))
+    m = N.new_manifest("_translate", f"{job['target']} translation", chunks, {
+        "model": "qwen", "temperature": float(temperature), "xvec_only": False, "seed": seed, "paragraph_gap": 0.0,
+        "check": bool(check), "pronunciations": "", "narrator_text": ref_text})
+    m["language"] = job["target"]
+    extra = T.text_files(segs, translations, job["detected"], job["target"], d / "text")  # includes any edits
+    run = {"manifest": m, "dir": str(N.work_dir()), "save": False, "ref_path": ref_path, "started": time.time(),
+           "extra_files": extra}
+    return (f"{note} Speaking {len(chunks)} chunks in {job['target']}, seed {seed}.", gr.update(value=None),
+            gr.update(value=None), run, (tick or 0) + 1, False)
 
 
 # --------------------------------------------------------------------------------------
@@ -1260,22 +1452,59 @@ with gr.Blocks(title="Voice Clone Lab") as demo:
 
                     @gr.render(inputs=narr_run)
                     def render_flagged(run):
-                        chunks = ((run or {}).get("manifest") or {}).get("chunks", [])
-                        flagged = [c for c in chunks if c.get("flag")]
-                        if not flagged:
-                            return
-                        gr.Markdown("Flagged chunks", elem_classes="section-title")
-                        for c in flagged:
-                            with gr.Row(equal_height=True, elem_classes="line-row"):
-                                gr.Markdown(f"**{c['i']:03d}** · Whisper heard {c['score']:.0%} of it  \n{c['text']}  \n"
-                                            f"*Heard:* {c['heard'] or '(nothing)'}", elem_classes="line-text")
-                                gr.Audio(str(Path(run["dir"]) / "chunks" / c["file"]), show_label=False,
-                                         interactive=False, type="filepath", elem_classes="line-audio")
-                                redo = gr.Button("Redo", size="sm", variant="secondary", elem_classes="line-redo")
-                                keep = gr.Button("Keep", size="sm", variant="secondary", elem_classes="line-redo")
-                                redo.click(lambda r, i=c["i"]: redo_chunk(r, i), narr_run,
-                                           [narr_status, narr_out, narr_files, narr_run])
-                                keep.click(lambda r, i=c["i"]: keep_chunk(r, i), narr_run, [narr_status, narr_run])
+                        flagged_rows(run, narr_run, narr_status, narr_out, narr_files)
+
+                # ---------------- Translate ----------------
+                with gr.Tab("Translate", id="translate") as translate_tab:
+                    tr_job = gr.State(None)    # transcript and translation so far
+                    tr_tick = gr.State(0)      # next transcribe/translate request
+                    tr_run = gr.State(None)    # the translated speech being made (Narrate's format)
+                    tr_tick2 = gr.State(0)     # next speaking request
+                    tr_halt = gr.State(False)
+                    gr.Markdown(
+                        "Upload speech in one language and get it back as subtitles and as speech in another, in the "
+                        "same voice. One speaker per clip. Qwen3-TTS does the speaking, whichever voice model is "
+                        "picked above.", elem_classes="hint")
+                    with gr.Row(equal_height=False):
+                        with gr.Column(scale=3):
+                            tr_audio = gr.Audio(label=f"Audio to translate (up to {T.MAX_SOURCE_MIN[ON_SPACE]} min)",
+                                                sources=["upload", "microphone"], type="filepath", elem_id="tr-audio")
+                        with gr.Column(scale=2):
+                            tr_src = gr.Dropdown(T.SOURCE_CHOICES, value=T.AUTO, label="Spoken in")
+                            tr_tgt = gr.Dropdown(SPOKEN_LANGUAGES, value="English", label="Translate into",
+                                                 info="The languages Qwen3-TTS can speak")
+                    tr_go = gr.Button("Transcribe and translate", variant="primary", elem_id="tr-go", elem_classes="go")
+                    tr_status = gr.Markdown(elem_id="tr-status", elem_classes="status")
+                    tr_table = gr.Dataframe(
+                        headers=["#", "Time", "Original", "Translation"], datatype=["number", "str", "str", "str"],
+                        type="array", interactive=True, wrap=True, elem_id="tr-table",
+                        label="Check the translation. Edit the Translation column if anything is off.",
+                        column_widths=["5%", "8%", "43%", "44%"])
+                    tr_text_files = gr.File(
+                        label="Text downloads: original subtitles, translated subtitles on the original timing, transcript",
+                        file_count="multiple", interactive=False)
+                    gr.Markdown("Speak it", elem_classes="section-title")
+                    with gr.Row(equal_height=False):
+                        with gr.Column(scale=1):
+                            tr_voice = gr.Radio(["Speaker in the upload"], value="Speaker in the upload", label="Voice")
+                            tr_lib = gr.Dropdown(choices=[], label="Voice from your Library", visible=False)
+                        with gr.Column(scale=1):
+                            tr_seed = gr.Number(value=-1, precision=0, label="Seed", info="-1 = random",
+                                                elem_id="tr-seed")
+                            tr_check = gr.Checkbox(value=True, label="Check every chunk with Whisper",
+                                                   info="Retries a chunk once if words are skipped or garbled, then flags it.")
+                    with gr.Row(equal_height=True):
+                        tr_speak = gr.Button("Speak translation", variant="primary", elem_id="tr-speak", elem_classes="go",
+                                             scale=5)
+                        tr_stop = gr.Button("Stop", variant="secondary", scale=1)
+                    tr_status2 = gr.Markdown(elem_id="tr-status2", elem_classes="status")
+                    tr_out = gr.Audio(label="Translated speech", type="filepath", interactive=False)
+                    tr_files = gr.File(label="Downloads: WAV, MP3, subtitles and transcript", file_count="multiple",
+                                       interactive=False)
+
+                    @gr.render(inputs=tr_run)
+                    def render_tr_flagged(run):
+                        flagged_rows(run, tr_run, tr_status2, tr_out, tr_files)
 
                 # ---------------- Library ----------------
                 with gr.Tab("Library", id="library"):
@@ -1462,6 +1691,18 @@ with gr.Blocks(title="Voice Clone Lab") as demo:
     narr_resume.click(resume_chapter, [narr_book, narr_chapter, narr_tick], narr_outputs)
     narr_tick.change(narr_step, [narr_run, narr_tick, narr_halt], [narr_status, narr_out, narr_files, narr_run, narr_tick])
     narr_stop.click(lambda: (True, "Stopping after the current batch..."), None, [narr_halt, narr_status], **quiet)
+
+    # Translate
+    demo.load(show_translate_controls, None, tr_voice, **quiet)
+    translate_tab.select(library_dropdowns_keep, tr_lib, tr_lib, **quiet)
+    tr_voice.change(lambda v: slot_library_choices()[0] if v == "Library" else gr.update(visible=False),
+                    tr_voice, tr_lib, **quiet)
+    tr_go.click(tr_start, [tr_audio, tr_src, tr_tgt, tr_tick], [tr_status, tr_table, tr_text_files, tr_job, tr_tick])
+    tr_tick.change(tr_step, [tr_job, tr_tick], [tr_status, tr_table, tr_text_files, tr_job, tr_tick])
+    tr_speak.click(tr_speak_start, [tr_job, tr_table, tr_voice, tr_lib, temperature, tr_seed, tr_check, tr_tick2],
+                   [tr_status2, tr_out, tr_files, tr_run, tr_tick2, tr_halt])
+    tr_tick2.change(narr_step, [tr_run, tr_tick2, tr_halt], [tr_status2, tr_out, tr_files, tr_run, tr_tick2])
+    tr_stop.click(lambda: (True, "Stopping after the current batch..."), None, [tr_halt, tr_status2], **quiet)
 
 if __name__ == "__main__":
     demo.launch(theme=THEME, css=CSS, head=HEAD)
