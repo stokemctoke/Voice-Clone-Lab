@@ -3,6 +3,9 @@ name: Publish
 on:
   push:
     branches: [master]
+    paths-ignore:  # the install files for your own or a rented GPU don't change the Space
+      - setup.sh
+      - scripts/**
   workflow_dispatch:
 
 concurrency:
@@ -26,6 +29,6 @@ jobs:
             exit 1
           fi
           mkdir ../space
-          git archive HEAD | tar -x -C ../space --exclude='.github*' --exclude='.gitignore'
+          git archive HEAD | tar -x -C ../space --exclude='.github*' --exclude='.gitignore' --exclude='setup.sh' --exclude='scripts'
           pipx run --spec huggingface-hub==2.8.0 hf upload "$SPACE" ../space . --repo-type space \
             --commit-message "Update from GitHub ${GITHUB_SHA::7}"

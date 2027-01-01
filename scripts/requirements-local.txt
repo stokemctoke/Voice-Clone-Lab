@@ -1,0 +1,4 @@
+# For running outside the Hugging Face Space (your own or a rented GPU). The Space gets gradio and spaces itself.
+-r ../requirements.txt
+gradio==6.17.3
+spaces==0.52.1
